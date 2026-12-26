@@ -229,7 +229,7 @@ func (s *Service) searchByWords(ctx context.Context, q string, req SearchRequest
 	if err != nil {
 		return nil, err
 	}
-	hits := rankByWords(q, rows)
+	hits := rankByWords(textWords(q), rows)
 	results, err := s.hydrateAndRank(ctx, hits, req, limit)
 	if err != nil {
 		return nil, err
@@ -244,14 +244,15 @@ func (s *Service) searchByWords(ctx context.Context, q string, req SearchRequest
 }
 
 func (s *Service) lexicalHits(ctx context.Context, q string) []scoredID {
-	if len(textWords(q)) == 0 {
+	words := textWords(q)
+	if len(words) == 0 {
 		return nil
 	}
 	rows, err := s.allWordRows(ctx)
 	if err != nil || len(rows) == 0 {
 		return nil
 	}
-	return rankByWords(q, rows)
+	return rankByWords(words, rows)
 }
 
 func (s *Service) allWordRows(ctx context.Context) ([]store.WordRow, error) {

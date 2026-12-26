@@ -44,7 +44,7 @@ type evalBucket struct {
 	MRRSum5 float64
 }
 
-func loadEvalCorpus(t *testing.T, relPath string) evalCorpus {
+func loadEvalCorpus(t testing.TB, relPath string) evalCorpus {
 	t.Helper()
 	raw, err := os.ReadFile(relPath)
 	if err != nil {
