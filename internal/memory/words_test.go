@@ -55,6 +55,18 @@ func TestRankByWordsMixedWeightTie(t *testing.T) {
 	}
 }
 
+func TestRankByWordsRepeatedFractionalWeights(t *testing.T) {
+	rows := []store.WordRow{
+		{ID: "mixed", Content: "甲 lock 乙 wait 丙 open"},
+		{ID: "whole", Content: "read write file"},
+	}
+	// Three identifier parts and three characters sum to three whole words.
+	hits := rankByWords(textWords("甲 乙 丙 LockWaitOpen read write file"), rows)
+	if len(hits) != 2 || hits[0].id != "mixed" || hits[0].score != 0.75 || hits[1].score != 0.75 {
+		t.Fatalf("expected a stable tie at 0.75, got %v", hits)
+	}
+}
+
 // Exercise both search paths without measuring model inference or access writes.
 func BenchmarkSearch(b *testing.B) {
 	corpus := loadEvalCorpus(b, filepath.Join("testdata", "retrieval_eval.json"))

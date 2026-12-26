@@ -192,7 +192,7 @@ func rankByWords(q map[string]float64, rows []store.WordRow) []scoredID {
 	if len(matches) == 0 {
 		return nil
 	}
-	scores := make([]struct{ sum, shared float64 }, len(rows))
+	scores := make([]struct{ sum, correction, shared float64 }, len(rows))
 	n := float64(len(rows))
 	logN := math.Log(1 + n)
 	least, total := 0.0, 0.0
@@ -207,8 +207,13 @@ func rankByWords(q map[string]float64, rows []store.WordRow) []scoredID {
 		least += base
 		total += weight
 		for _, i := range ids {
-			scores[i].sum += weight
-			scores[i].shared += base
+			// Kahan summation keeps repeated fractional weights from breaking ties.
+			s := &scores[i]
+			y := weight - s.correction
+			next := s.sum + y
+			s.correction = (next - s.sum) - y
+			s.sum = next
+			s.shared += base
 		}
 	}
 	least = min(least, wordsShared)
