@@ -61,7 +61,7 @@ Command-specific flags must appear before positional arguments (standard Go `fla
 | `mcp [flags]` | `--transport` (`stdio`\|`http`), `--listen` (`127.0.0.1:23102`), `--token` | Starts the MCP JSON-RPC 2.0 server |
 | `version` / `help` | — | Prints binary version or CLI usage |
 
-Supported keys for `config set`: `listenAddr`, `reuseTeaAuth`, `memory.embeddingModel`, `memory.llmModel`, `memory.enabled`, `memory.queryRewriting`. Edit `<dataDir>/config.json` directly for `memory.providers` and `memory.sleep` fields; a running daemon hot-reloads `config.json` on modification.
+Supported keys for `config set`: `listenAddr`, `reuseTeaAuth`, `memory.embeddingModel`, `memory.llmModel`, `memory.enabled`, `memory.autoRetrieve`, `memory.autoSummarize`, `memory.queryRewriting`, `memory.similarityThreshold` (`0..1`), and `memory.maxRetrievedMemories` (`1..20`). Edit `<dataDir>/config.json` directly for `memory.providers` and `memory.sleep` fields; a running daemon hot-reloads `config.json` on modification.
 
 ## Configuration (`config.json`)
 
@@ -160,10 +160,11 @@ All files under `<dataDir>` (`0700`) are created with `0600` permissions:
 
 - `config.json`: persisted configuration (hot-reloaded by the daemon).
 - `memory.db`, `memory.db-wal`, `memory.db-shm`: SQLite WAL database and companion files.
-- `daemon.json`: active daemon `{pid, addr, token, startedAt}` written atomically on startup and removed on clean exit.
+- `daemon.json`: active daemon `{pid, addr, token, version, startedAt}` written atomically on startup and removed on clean exit.
 - `daemon.lock`: OS advisory `flock` file enforcing a single daemon and sleep scheduler instance per data directory.
 - `daemon.log`: stdout/stderr log for lazily spawned background daemons.
 - `mcp.json`: generated bearer token metadata when running `mcp --transport http` without `--token` or `TEA_MEMORY_MCP_TOKEN`.
+- `.ext-notices.json`: once-ever setup notice markers (`recall:no-model`, `extract:no-llm`) written atomically (`0600`) by the `@futuretea/tea` extension when `dataDir` already exists, and cleared automatically on healthy recovery.
 - `embedding-models/`: downloaded ONNX models and tokenizer JSON files.
 
 ## Troubleshooting

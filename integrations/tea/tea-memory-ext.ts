@@ -5,9 +5,10 @@
  * - Zero external npm dependencies (Node.js built-ins only).
  * - Never mutates systemPrompt in before_agent_start (obeys tea's
  *   no-before-agent-start-system-prompt & prompt-cache prefix invariants).
- * - Injects recalled memories as a non-persisted trailing context message inside
- *   pi.on("context") with a tight latency budget, and runs background extraction
- *   on pi.on("agent_end").
+ * - Pins recalled memories in place after their originating user turn inside
+ *   pi.on("context") as non-persisted display:false messages so multi-turn and
+ *   intra-turn tool-call prompt cache prefixes remain byte-identical, and runs
+ *   background extraction on pi.on("agent_end").
  * - Communicates with the loopback daemon using 0600 daemon.json bearer auth;
  *   never invokes shell=true and never logs tokens.
  */
@@ -18,21 +19,26 @@ import path from "node:path";
 import {
   DaemonRequestError,
   callDaemon,
+  clearPersistedNotice,
+  hasPersistedNotice,
+  isMemoryInitialized,
   isOlderDaemonVersion,
+  markPersistedNotice,
   normalizeExtensionOptions,
   resolveDataDir,
   sanitizeTerminal,
 } from "./daemon-client.ts";
 import type {
   ExtensionContextLike,
+  PinnedRecall,
   RecalledMemory,
   SessionState,
   TeaMemoryExtensionOptions,
 } from "./daemon-client.ts";
 import { MEMORY_SUBCOMMANDS, handleMemoryCommand } from "./memory-commands.ts";
 
-export { isOlderDaemonVersion, normalizeExtensionOptions, resolveDataDir };
-export type { ExtensionContextLike, TeaMemoryExtensionOptions };
+export { isMemoryInitialized, isOlderDaemonVersion, normalizeExtensionOptions, resolveDataDir };
+export type { ExtensionContextLike, PinnedRecall, TeaMemoryExtensionOptions };
 
 export interface ContextMessageLike {
   role?: string;
@@ -132,10 +138,11 @@ function hasPendingToolTail(messages: ContextMessageLike[]): boolean {
 
 function clearRecallState(state: SessionState): void {
   state.lastRecallKey = "";
-  state.lastRecallContext = "";
   state.lastRecalled = [];
   state.lastRecallByWords = false;
 }
+
+const isStandby = (state: SessionState) => state.standbyWhenUninitialized && !isMemoryInitialized(state.dataDir);
 
 function notifyDegradedOnce(state: SessionState, ctx: ExtensionContextLike | undefined, key: string, msg: string): void {
   if (state.notifiedIssues.has(key)) return;
@@ -143,13 +150,11 @@ function notifyDegradedOnce(state: SessionState, ctx: ExtensionContextLike | und
   ctx?.ui?.notify?.(sanitizeTerminal(msg), "warning");
 }
 
-function findLastUserTurn(messages: ContextMessageLike[]): { idx: number; text: string } | null {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role !== "user") continue;
-    const text = extractText(messages[i].content);
-    if (text) return { idx: i, text };
-  }
-  return null;
+function notifySetupOnce(state: SessionState, ctx: ExtensionContextLike | undefined, key: string, msg: string): void {
+  if (state.notifiedIssues.has(key) || hasPersistedNotice(state.dataDir, key)) return;
+  state.notifiedIssues.add(key);
+  markPersistedNotice(state.dataDir, key);
+  ctx?.ui?.notify?.(sanitizeTerminal(msg), "warning");
 }
 
 function notifyUpgradeFailed(state: SessionState, ctx: ExtensionContextLike | undefined): (reason: string) => void {
@@ -164,50 +169,123 @@ function notifyUpgradeFailed(state: SessionState, ctx: ExtensionContextLike | un
   };
 }
 
-async function handleContextRecall(state: SessionState, event: Record<string, unknown>, ctx: ExtensionContextLike): Promise<unknown> {
-  const messages = event?.messages as ContextMessageLike[] | undefined;
-  if (!Array.isArray(messages) || messages.length === 0 || hasPendingToolTail(messages)) return undefined;
-  const userTurn = findLastUserTurn(messages);
-  if (!userTurn) return undefined;
-
-  const projectId = resolveProjectId(ctx?.cwd);
-  const recallKey = `${projectId}\0${userTurn.idx}\0${userTurn.text}`;
-  let recallText = state.lastRecallContext;
-  if (recallKey !== state.lastRecallKey) {
-    try {
-      const res = await callDaemon<RetrieveResponse>(
-        state, "POST", "/api/memories/retrieve",
-        { message: userTurn.text, projectId, agentId: "tea", auto: true }, RECALL_TIMEOUT_MS, notifyUpgradeFailed(state, ctx),
-      );
-      if (!res) {
-        clearRecallState(state);
-        notifyDegradedOnce(state, ctx, "daemon:unavailable", DAEMON_UNAVAILABLE_HINT);
-        return undefined;
-      }
-      if (res.warning && res.warning !== TRANSIENT_BACKFILL_WARNING) {
-        notifyDegradedOnce(state, ctx, "recall:degraded", `tea-memory: semantic recall degraded (${res.warning}). Run \`tea-memory doctor\` to inspect.`);
-      }
-      recallText = typeof res.context === "string" ? res.context.trim() : "";
-      state.lastRecallKey = recallKey;
-      state.lastRecallContext = recallText;
-      state.lastRecalled = Array.isArray(res.usedMemories) ? res.usedMemories : [];
-      state.lastRecallByWords = Boolean(res.byWords);
-    } catch {
-      clearRecallState(state);
-      notifyDegradedOnce(state, ctx, "daemon:unavailable", DAEMON_UNAVAILABLE_HINT);
-      return undefined;
-    }
-  }
-  if (!recallText) return undefined;
-  const filtered = messages.filter((m) => m?.customType !== "tea-memory-recall");
-  return { messages: [...filtered, { role: "custom", customType: "tea-memory-recall", content: recallText, display: false, timestamp: Date.now() }] };
+function turnPinKey(idx: number, msg: ContextMessageLike, text: string): string {
+  const ts = typeof msg.timestamp === "number" ? String(msg.timestamp) : "";
+  return `${idx}\0${ts}\0${text}`;
 }
 
-function handleAgentEndExtract(state: SessionState, event: Record<string, unknown>, ctx: ExtensionContextLike): void {
-  const rawMessages = event?.messages as ContextMessageLike[] | undefined;
-  if (!Array.isArray(rawMessages) || rawMessages.length < 2) return;
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  const turnMsgs = rawMessages
+function findActiveUserTurn(messages: ContextMessageLike[]): { idx: number; msg: ContextMessageLike; text: string } | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const role = messages[i]?.role;
+    if (role === "assistant") return null;
+    if (role !== "user") continue;
+    const text = extractText(messages[i].content);
+    return text ? { idx: i, msg: messages[i], text } : null;
+  }
+  return null;
+}
+
+function applyPinnedRecalls(filtered: ContextMessageLike[], pinned: Map<string, PinnedRecall>): ContextMessageLike[] | null {
+  if (pinned.size === 0) return null;
+  const out: ContextMessageLike[] = [];
+  const matchedKeys = new Set<string>();
+  for (let i = 0; i < filtered.length; i += 1) {
+    const m = filtered[i];
+    out.push(m);
+    if (m?.role !== "user") continue;
+    const key = turnPinKey(i, m, extractText(m.content));
+    const hit = pinned.get(key);
+    if (!hit) continue;
+    matchedKeys.add(key);
+    out.push({
+      role: "custom",
+      customType: "tea-memory-recall",
+      content: hit.content,
+      display: false,
+      timestamp: hit.timestamp,
+    });
+  }
+  // Drop entries invalidated by compaction or branch rewind while preserving active turns.
+  for (const k of pinned.keys()) {
+    if (!matchedKeys.has(k)) pinned.delete(k);
+  }
+  return matchedKeys.size > 0 ? out : null;
+}
+
+function handleRecallDiagnostics(state: SessionState, ctx: ExtensionContextLike, res: RetrieveResponse): void {
+  if (res.skipped) return;
+  if (res.noEmbeddingModel) {
+    const detail = res.warning || "no embedding model configured";
+    notifySetupOnce(state, ctx, "recall:no-model", `tea-memory: semantic recall using lexical fallback (${detail}). Run \`tea-memory init\` or \`tea-memory doctor\` to set up a local model.`);
+    return;
+  }
+  clearPersistedNotice(state.dataDir, "recall:no-model");
+  if (res.warning && res.warning !== TRANSIENT_BACKFILL_WARNING) {
+    notifyDegradedOnce(state, ctx, "recall:degraded", `tea-memory: semantic recall degraded (${res.warning}). Run \`tea-memory doctor\` to inspect.`);
+  }
+}
+
+function replayPinned(filtered: ContextMessageLike[], pinned: Map<string, PinnedRecall>): { messages: ContextMessageLike[] } | undefined {
+  const replayed = applyPinnedRecalls(filtered, pinned);
+  return replayed ? { messages: replayed } : undefined;
+}
+
+async function fetchAndPinRecall(
+  state: SessionState, ctx: ExtensionContextLike, text: string, projectId: string, pinKey: string, recallKey: string, epoch: number,
+): Promise<void> {
+  try {
+    const res = await callDaemon<RetrieveResponse>(
+      state, "POST", "/api/memories/retrieve",
+      { message: text, projectId, agentId: "tea", auto: true }, RECALL_TIMEOUT_MS, notifyUpgradeFailed(state, ctx),
+    );
+    if (state.sessionEpoch !== epoch) return;
+    if (!res) {
+      clearRecallState(state);
+      notifyDegradedOnce(state, ctx, "daemon:unavailable", DAEMON_UNAVAILABLE_HINT);
+      return;
+    }
+    handleRecallDiagnostics(state, ctx, res);
+    const recallText = typeof res.context === "string" ? res.context.trim() : "";
+    state.lastRecallKey = recallKey;
+    state.lastRecalled = Array.isArray(res.usedMemories) ? res.usedMemories : [];
+    state.lastRecallByWords = Boolean(res.byWords);
+    if (recallText) state.pinnedRecalls.set(pinKey, { content: recallText, timestamp: Date.now() });
+    else state.pinnedRecalls.delete(pinKey);
+  } catch {
+    if (state.sessionEpoch !== epoch) return;
+    clearRecallState(state);
+    notifyDegradedOnce(state, ctx, "daemon:unavailable", DAEMON_UNAVAILABLE_HINT);
+  }
+}
+
+async function handleContextRecall(state: SessionState, event: Record<string, unknown>, ctx: ExtensionContextLike): Promise<unknown> {
+  const messages = event?.messages as ContextMessageLike[] | undefined;
+  if (!Array.isArray(messages) || messages.length === 0 || isStandby(state)) return undefined;
+
+  const filtered = messages.filter((m) => m?.customType !== "tea-memory-recall");
+  if (filtered.length === 0) return undefined;
+  if (hasPendingToolTail(filtered)) return replayPinned(filtered, state.pinnedRecalls);
+
+  const userTurn = findActiveUserTurn(filtered);
+  if (!userTurn) return replayPinned(filtered, state.pinnedRecalls);
+
+  const projectId = resolveProjectId(ctx?.cwd);
+  const pinKey = turnPinKey(userTurn.idx, userTurn.msg, userTurn.text);
+  const recallKey = `${projectId}\0${pinKey}`;
+  if (state.paused) {
+    if (recallKey !== state.lastRecallKey) clearRecallState(state);
+    return replayPinned(filtered, state.pinnedRecalls);
+  }
+  const epoch = state.sessionEpoch;
+  if (recallKey !== state.lastRecallKey) {
+    await fetchAndPinRecall(state, ctx, userTurn.text, projectId, pinKey, recallKey, epoch);
+  }
+  if (state.sessionEpoch !== epoch) return undefined;
+  return replayPinned(filtered, state.pinnedRecalls);
+}
+
+function buildExtractMessages(rawMessages: ContextMessageLike[], tz: string) {
+  return rawMessages
     .filter((m) => m && (m.role === "user" || m.role === "assistant"))
     .slice(-4)
     .map((m, idx) => ({
@@ -218,17 +296,35 @@ function handleAgentEndExtract(state: SessionState, event: Record<string, unknow
       timeZone: tz,
     }))
     .filter((m) => m.content.length > 0);
+}
+
+function handleExtractOutcome(state: SessionState, ctx: ExtensionContextLike, res: ExtractResponse | null): void {
+  if (!res) {
+    notifyDegradedOnce(state, ctx, "daemon:unavailable", DAEMON_UNAVAILABLE_HINT);
+  } else if (res.skipped === "no LLM model configured") {
+    notifySetupOnce(state, ctx, "extract:no-llm", "tea-memory: auto-extraction skipped (no LLM model configured). Run `tea-memory init` or `tea-memory doctor` to configure.");
+  } else if (!res.skipped) {
+    clearPersistedNotice(state.dataDir, "extract:no-llm");
+  }
+}
+
+function handleAgentEndExtract(state: SessionState, event: Record<string, unknown>, ctx: ExtensionContextLike): void {
+  if (state.paused || isStandby(state)) return;
+  const rawMessages = event?.messages as ContextMessageLike[] | undefined;
+  if (!Array.isArray(rawMessages) || rawMessages.length < 2) return;
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const turnMsgs = buildExtractMessages(rawMessages, tz);
   if (turnMsgs.length < 2) return;
 
+  const epoch = state.sessionEpoch;
   void callDaemon<ExtractResponse>(
     state, "POST", "/api/memories/extract",
     { messages: turnMsgs, projectId: resolveProjectId(ctx?.cwd), agentId: "tea", timeZone: tz, auto: true }, EXTRACT_TIMEOUT_MS, notifyUpgradeFailed(state, ctx),
   ).then((res) => {
-    if (!res) notifyDegradedOnce(state, ctx, "daemon:unavailable", DAEMON_UNAVAILABLE_HINT);
-    else if (res.skipped === "no LLM model configured") {
-      notifyDegradedOnce(state, ctx, "extract:no-llm", "tea-memory: auto-extraction skipped (no LLM model configured). Run `tea-memory init` or `tea-memory doctor` to configure.");
-    }
+    if (state.sessionEpoch !== epoch) return;
+    handleExtractOutcome(state, ctx, res);
   }).catch((err) => {
+    if (state.sessionEpoch !== epoch) return;
     if (err instanceof DaemonRequestError && !err.reconnectable) {
       notifyDegradedOnce(state, ctx, "extract:failed", `tea-memory: auto-extraction failed (${err.message}). Run \`tea-memory doctor\` to inspect.`);
     } else {
@@ -247,27 +343,36 @@ export function registerTeaMemoryExtension(pi: ExtensionAPILike, envOrOpts?: Nod
     binPath: opts.binPath?.trim() || "",
     expectedVersion: opts.expectedVersion?.trim() || "",
     autoRestartOnVersionMismatch: opts.autoRestartOnVersionMismatch ?? true,
+    standbyWhenUninitialized: opts.standbyWhenUninitialized ?? false,
+    paused: false,
+    sessionEpoch: 0,
     upgradeAttempted: false,
     upgradeInFlight: null,
     lastRecallKey: "",
-    lastRecallContext: "",
     lastRecalled: [],
     lastRecallByWords: false,
+    pinnedRecalls: new Map<string, PinnedRecall>(),
     notifiedIssues: new Set<string>(),
   };
-  const resetCache = () => {
+  const resetBranch = () => {
+    state.sessionEpoch += 1;
     clearRecallState(state);
+    state.pinnedRecalls.clear();
     state.notifiedIssues.clear();
     state.upgradeAttempted = false;
   };
+  const resetSession = () => {
+    resetBranch();
+    state.paused = false;
+  };
 
-  pi.on("session_start", resetCache);
-  pi.on("session_tree", resetCache);
-  pi.on("session_shutdown", resetCache);
+  pi.on("session_start", resetSession);
+  pi.on("session_tree", resetBranch);
+  pi.on("session_shutdown", resetSession);
   pi.on("context", (event, ctx) => handleContextRecall(state, event, ctx));
   pi.on("agent_end", (event, ctx) => handleAgentEndExtract(state, event, ctx));
   pi.registerCommand("memory", {
-    description: "Inspect and manage tea-memory: /memory [search <q> | add <text> | list | last | status | sleep [status|preview|run] | doctor]",
+    description: "Inspect and manage tea-memory: /memory [search <q> | add <text> | list | last | pause | resume | status | sleep [status|preview|run] | doctor]",
     getArgumentCompletions: (prefix) => {
       if (prefix.includes(" ")) return null;
       const needle = prefix.trim().toLowerCase();

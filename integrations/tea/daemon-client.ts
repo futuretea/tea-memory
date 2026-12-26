@@ -1,9 +1,11 @@
 /**
- * Loopback daemon HTTP client, discovery, version-upgrade restart, and shared
- * types for the @futuretea/tea tea-memory extension (Node.js built-ins only).
+ * Loopback daemon HTTP client, discovery, standby/notice state, version-upgrade
+ * restart, and shared types for the @futuretea/tea tea-memory extension
+ * (Node.js built-ins only).
  */
 
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -21,10 +23,12 @@ export interface TeaMemoryExtensionOptions {
   enabled?: boolean;
   expectedVersion?: string;
   autoRestartOnVersionMismatch?: boolean;
+  standbyWhenUninitialized?: boolean;
 }
 
 export type DaemonMeta = { pid: number; addr: string; token: string; version?: string };
 export type RecalledMemory = { id: string; content: string; score: number };
+export type PinnedRecall = { content: string; timestamp: number };
 export type NotifyFn = (msg: string, level?: "info" | "warning" | "error") => void;
 export type RequireDaemonFn = <T>(method: string, urlPath: string, body: unknown, timeoutMs?: number) => Promise<T | null>;
 
@@ -34,12 +38,15 @@ export interface SessionState {
   binPath: string;
   expectedVersion: string;
   autoRestartOnVersionMismatch: boolean;
+  standbyWhenUninitialized: boolean;
+  paused: boolean;
+  sessionEpoch: number;
   upgradeAttempted: boolean;
   upgradeInFlight: Promise<DaemonMeta | null> | null;
   lastRecallKey: string;
-  lastRecallContext: string;
   lastRecalled: RecalledMemory[];
   lastRecallByWords: boolean;
+  pinnedRecalls: Map<string, PinnedRecall>;
   notifiedIssues: Set<string>;
 }
 
@@ -49,8 +56,18 @@ export const POLL_TIMEOUT_MS = 5_000;
 export const POLL_INTERVAL_MS = 250;
 export const LONG_OP_TIMEOUT_MS = 300_000;
 export const DAEMON_UNAVAILABLE_CMD_MSG = "tea-memory daemon is unavailable (ensure `tea-memory` is on PATH).";
+export const STANDBY_HINT_MSG = "tea-memory is in standby (not initialized yet). Run `tea-memory init` (or `/memory add <fact>`) to activate.";
 
-const OPTION_KEYS = new Set(["env", "dataDir", "binPath", "enabled", "expectedVersion", "autoRestartOnVersionMismatch"]);
+const NOTICES_FILE = ".ext-notices.json";
+const OPTION_KEYS = new Set([
+  "env",
+  "dataDir",
+  "binPath",
+  "enabled",
+  "expectedVersion",
+  "autoRestartOnVersionMismatch",
+  "standbyWhenUninitialized",
+]);
 
 export function normalizeExtensionOptions(envOrOpts?: NodeJS.ProcessEnv | TeaMemoryExtensionOptions): TeaMemoryExtensionOptions {
   if (!envOrOpts || envOrOpts === process.env) return { env: process.env };
@@ -72,6 +89,78 @@ export const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout
 export function resolveDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.TEA_MEMORY_HOME?.trim() || env.TEA_MEMORY_DATA_DIR?.trim();
   return explicit || path.join(os.homedir(), ".tea-memory");
+}
+
+/**
+ * Reports whether dataDir has any tea-memory runtime state (config, database,
+ * or running daemon metadata) without creating directories or files.
+ */
+export function isMemoryInitialized(dataDir: string): boolean {
+  for (const name of ["config.json", "memory.db", "daemon.json"]) {
+    if (fs.existsSync(path.join(dataDir, name))) return true;
+  }
+  return false;
+}
+
+function readPersistedNotices(dataDir: string): Record<string, boolean> {
+  const filePath = path.join(dataDir, NOTICES_FILE);
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.size > 4096) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v === true) out[k] = true;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedNotices(dataDir: string, notices: Record<string, boolean>): void {
+  // Never create dataDir during read-only standby; refuse non-regular/symlinked target files.
+  if (!fs.existsSync(dataDir)) return;
+  const filePath = path.join(dataDir, NOTICES_FILE);
+  let tmp = "";
+  let createdTmp = false;
+  try {
+    try {
+      if (!fs.lstatSync(filePath).isFile()) return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return;
+    }
+    const nonce = crypto.randomBytes(6).toString("hex");
+    tmp = path.join(dataDir, `.ext-notices-${process.pid}-${nonce}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify(notices, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    createdTmp = true;
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, filePath);
+  } catch {
+    if (createdTmp) {
+      try { fs.unlinkSync(tmp); } catch { return; }
+    }
+    return;
+  }
+}
+
+export function hasPersistedNotice(dataDir: string, key: string): boolean {
+  return readPersistedNotices(dataDir)[key] === true;
+}
+
+export function markPersistedNotice(dataDir: string, key: string): void {
+  const cur = readPersistedNotices(dataDir);
+  if (cur[key]) return;
+  cur[key] = true;
+  writePersistedNotices(dataDir, cur);
+}
+
+export function clearPersistedNotice(dataDir: string, key: string): void {
+  const cur = readPersistedNotices(dataDir);
+  if (!cur[key]) return;
+  delete cur[key];
+  writePersistedNotices(dataDir, cur);
 }
 
 interface ParsedSemver {

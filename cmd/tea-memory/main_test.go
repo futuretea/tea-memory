@@ -599,3 +599,52 @@ func TestHumanReadableListSearchAndSleepPreviewOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigSetRetrievalAndSummarizeKnobs(t *testing.T) {
+	dir := t.TempDir()
+	// Transient env overrides MUST NOT be persisted by disk-only config set.
+	t.Setenv("TEA_MEMORY_LLM_MODEL", "openai:ephemeral-env-model")
+	for _, args := range [][]string{
+		{"--data-dir", dir, "config", "set", "memory.similarityThreshold", "0"},
+		{"--data-dir", dir, "config", "set", "memory.similarityThreshold", "1"},
+		{"--data-dir", dir, "config", "set", "memory.similarityThreshold", "-0"},
+		{"--data-dir", dir, "config", "set", "memory.similarityThreshold", "0.35"},
+		{"--data-dir", dir, "config", "set", "memory.maxRetrievedMemories", "1"},
+		{"--data-dir", dir, "config", "set", "memory.maxRetrievedMemories", "20"},
+		{"--data-dir", dir, "config", "set", "memory.maxRetrievedMemories", "3"},
+		{"--data-dir", dir, "config", "set", "memory.autoRetrieve", "false"},
+		{"--data-dir", dir, "config", "set", "memory.autoSummarize", "false"},
+	} {
+		var o, e bytes.Buffer
+		if code := run(args, &o, &e); code != 0 {
+			t.Fatalf("config set %v failed (%d): %s %s", args, code, o.String(), e.String())
+		}
+	}
+	loaded, err := config.LoadFile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Memory.SimilarityThreshold != 0.35 || loaded.Memory.MaxRetrievedMemories != 3 ||
+		loaded.Memory.AutoRetrieve || loaded.Memory.AutoSummarize {
+		t.Fatalf("unexpected persisted config: %+v", loaded.Memory)
+	}
+	if loaded.Memory.LLMModel != "" {
+		t.Fatalf("transient env override leaked to config.json: %q", loaded.Memory.LLMModel)
+	}
+
+	for _, bad := range [][]string{
+		{"--data-dir", dir, "config", "set", "memory.similarityThreshold", "1.5"},
+		{"--data-dir", dir, "config", "set", "memory.similarityThreshold", "-0.1"},
+		{"--data-dir", dir, "config", "set", "memory.similarityThreshold", "NaN"},
+		{"--data-dir", dir, "config", "set", "memory.similarityThreshold", "+Inf"},
+		{"--data-dir", dir, "config", "set", "memory.similarityThreshold", "-Inf"},
+		{"--data-dir", dir, "config", "set", "memory.maxRetrievedMemories", "0"},
+		{"--data-dir", dir, "config", "set", "memory.maxRetrievedMemories", "21"},
+		{"--data-dir", dir, "config", "set", "memory.autoSummarize", "maybe"},
+	} {
+		var o, e bytes.Buffer
+		if code := run(bad, &o, &e); code == 0 {
+			t.Fatalf("expected invalid config set %v to fail", bad)
+		}
+	}
+}

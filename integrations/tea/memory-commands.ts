@@ -9,9 +9,11 @@ import {
   LONG_OP_TIMEOUT_MS,
   POLL_INTERVAL_MS,
   POLL_TIMEOUT_MS,
+  STANDBY_HINT_MSG,
   callDaemon,
   callDaemonWithMeta,
   isConflictError,
+  isMemoryInitialized,
   requestDaemonOnce,
   sanitizeTerminal,
   sleepMs,
@@ -46,6 +48,8 @@ export const MEMORY_SUBCOMMANDS = [
   { value: "add", label: "add <content>" },
   { value: "list", label: "list [limit]" },
   { value: "last", label: "last" },
+  { value: "pause", label: "pause" },
+  { value: "resume", label: "resume" },
   { value: "status", label: "status" },
   { value: "sleep", label: "sleep [status|preview|run]" },
   { value: "doctor", label: "doctor" },
@@ -192,12 +196,37 @@ function runMemoryLastCmd(state: SessionState, notify: NotifyFn): void {
   notify(`Last turn recalled ${rows.length} (${mode}):\n${rows.join("\n")}\nTip: run \`tea-memory delete <id>\` to remove a stale memory.`);
 }
 
-async function runMemoryStatusCmd(requireDaemon: RequireDaemonFn, notify: NotifyFn): Promise<void> {
+async function runMemoryStatusCmd(state: SessionState, requireDaemon: RequireDaemonFn, notify: NotifyFn): Promise<void> {
   const st = await requireDaemon<{ ready?: boolean; activeEmbeddingModel?: string; needsRebuild?: boolean; extractHealth?: { consecutiveErrors?: number; lastError?: string } }>("GET", "/api/memories/status", undefined);
   const stats = st ? await requireDaemon<{ total?: number; withVectors?: number; archiveTotal?: number }>("GET", "/api/memories/stats", undefined) : null;
   if (st && stats) {
     const eh = st.extractHealth?.consecutiveErrors ? ` extractWarn=${st.extractHealth.consecutiveErrors} (${st.extractHealth.lastError ?? "failed"})` : "";
-    notify(`tea-memory ready=${Boolean(st.ready)} total=${stats.total ?? 0} vectors=${stats.withVectors ?? 0} archive=${stats.archiveTotal ?? 0} model=${st.activeEmbeddingModel || "none"} needsRebuild=${Boolean(st.needsRebuild)}${eh}`);
+    const paused = state.paused ? " paused=true" : "";
+    notify(`tea-memory ready=${Boolean(st.ready)} total=${stats.total ?? 0} vectors=${stats.withVectors ?? 0} archive=${stats.archiveTotal ?? 0} model=${st.activeEmbeddingModel || "none"} needsRebuild=${Boolean(st.needsRebuild)}${paused}${eh}`);
+  }
+}
+
+const STANDBY_GATED_SUBCOMMANDS = new Set(["search", "list", "sleep", "status", "doctor"]);
+
+async function dispatchMemorySubcommand(
+  state: SessionState, sub: string, rest: string[], restText: string, projectId: string,
+  requireDaemon: RequireDaemonFn, notify: NotifyFn, onUpgradeFailed: (reason: string) => void,
+): Promise<void> {
+  switch (sub) {
+    case "search": return await runMemorySearchCmd(restText, projectId, requireDaemon, notify);
+    case "add": return await runMemoryAddCmd(restText, projectId, requireDaemon, notify);
+    case "list": return await runMemoryListCmd(rest[0], requireDaemon, notify);
+    case "last": return runMemoryLastCmd(state, notify);
+    case "pause":
+      state.paused = true;
+      return notify("tea-memory paused for this session (auto-recall and extraction disabled). Run `/memory resume` to re-enable.");
+    case "resume":
+      state.paused = false;
+      return notify("tea-memory resumed for this session.");
+    case "sleep": return await runMemorySleepCmd(state, (rest[0] ?? "status").toLowerCase(), requireDaemon, notify, onUpgradeFailed);
+    case "status":
+    case "doctor": return await runMemoryStatusCmd(state, requireDaemon, notify);
+    default: notify("Usage: /memory [search <q> | add <text> | list | last | pause | resume | status | sleep [status|preview|run] | doctor]", "warning");
   }
 }
 
@@ -214,18 +243,11 @@ export async function handleMemoryCommand(
   const [subRaw = "status", ...rest] = trimmed ? trimmed.split(/\s+/) : ["status"];
   const sub = subRaw.toLowerCase();
   const restText = trimmed.slice(subRaw.length).trim();
-
+  if (STANDBY_GATED_SUBCOMMANDS.has(sub) && state.standbyWhenUninitialized && !isMemoryInitialized(state.dataDir)) {
+    return notify(STANDBY_HINT_MSG, "info");
+  }
   try {
-    switch (sub) {
-      case "search": return await runMemorySearchCmd(restText, projectId, requireDaemon, notify);
-      case "add": return await runMemoryAddCmd(restText, projectId, requireDaemon, notify);
-      case "list": return await runMemoryListCmd(rest[0], requireDaemon, notify);
-      case "last": return runMemoryLastCmd(state, notify);
-      case "sleep": return await runMemorySleepCmd(state, (rest[0] ?? "status").toLowerCase(), requireDaemon, notify, onUpgradeFailed);
-      case "status":
-      case "doctor": return await runMemoryStatusCmd(requireDaemon, notify);
-      default: notify("Usage: /memory [search <q> | add <text> | list | last | status | sleep [status|preview|run] | doctor]", "warning");
-    }
+    await dispatchMemorySubcommand(state, sub, rest, restText, projectId, requireDaemon, notify, onUpgradeFailed);
   } catch (err) {
     notify(`tea-memory error: ${err instanceof Error ? err.message : String(err)}`, "error");
   }

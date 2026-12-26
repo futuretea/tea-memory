@@ -114,13 +114,47 @@ exit 1
       assert.match(shimOut, new RegExp(`tea-memory 0\\.2\\.0 \\(${currentId}\\)`));
     }
 
-    // 5. Embedded registerTeaMemoryExtension defaults binPath + expectedVersion and upgrades an older daemon.
+    // 5. Embedded registerTeaMemoryExtension defaults standbyWhenUninitialized=true (silent on empty dataDir),
+    // then defaults binPath + expectedVersion and upgrades an older daemon once initialized.
     if (ALL_TARGETS.some((t) => t.id === currentId)) {
+      const standbyHandlers = new Map();
+      const standbyCmds = new Map();
+      const standbyPi = {
+        on(ev, fn) { standbyHandlers.set(ev, fn); },
+        registerCommand(name, opts) { standbyCmds.set(name, opts); },
+      };
+      mod.registerTeaMemoryExtension(standbyPi, { env: {}, dataDir });
+      assert.equal(mod.isMemoryInitialized(dataDir), false);
+      const standbyNotes = [];
+      const standbyCtx = { cwd: tmpRoot, ui: { notify: (msg, level) => standbyNotes.push({ msg, level }) } };
+      assert.equal(await standbyHandlers.get("context")({ messages: [{ role: "user", content: "hi" }] }, standbyCtx), undefined);
+      await standbyCmds.get("memory").handler("status", standbyCtx);
+      assert.equal(standbyNotes.length, 1);
+      assert.match(standbyNotes[0].msg, /in standby/);
+
+      // Explicit standbyWhenUninitialized: false overrides the embedded default.
+      const eagerHandlers = new Map();
+      const eagerPi = { on(ev, fn) { eagerHandlers.set(ev, fn); }, registerCommand() {} };
+      const eagerNotes = [];
+      mod.registerTeaMemoryExtension(eagerPi, {
+        env: {},
+        dataDir,
+        binPath: path.join(dataDir, "missing-bin"),
+        standbyWhenUninitialized: false,
+      });
+      await eagerHandlers.get("context")(
+        { messages: [{ role: "user", content: "hi" }] },
+        { cwd: tmpRoot, ui: { notify: (msg, level) => eagerNotes.push({ msg, level }) } },
+      );
+      assert.equal(eagerNotes.length, 1);
+      assert.match(eagerNotes[0].msg, /daemon is unavailable/);
+
       fs.writeFileSync(
         path.join(dataDir, "daemon.json"),
         JSON.stringify({ pid: 1, addr, token: oldToken, version: "0.1.0" }),
         { mode: 0o600 },
       );
+      assert.equal(mod.isMemoryInitialized(dataDir), true);
       const commands = new Map();
       const pi = {
         on() {},

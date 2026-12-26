@@ -32,6 +32,7 @@ export interface TeaMemoryExtensionOptions {
   enabled?: boolean;
   expectedVersion?: string;
   autoRestartOnVersionMismatch?: boolean;
+  standbyWhenUninitialized?: boolean;
 }
 
 export interface ResolveBinaryOptions {
@@ -56,6 +57,7 @@ export function resolveBinaryPath(opts?: ResolveBinaryOptions): string | null;
 export function resolveDataDir(env?: NodeJS.ProcessEnv): string;
 export function resolveProjectId(cwd?: string): string;
 export function extractText(content: unknown): string;
+export function isMemoryInitialized(dataDir: string): boolean;
 export function isOlderDaemonVersion(runningVersion: string | undefined, expectedVersion: string | undefined): boolean;
 export function registerTeaMemoryExtension(pi: ExtensionAPILike, envOrOpts?: NodeJS.ProcessEnv | TeaMemoryExtensionOptions): void;
 

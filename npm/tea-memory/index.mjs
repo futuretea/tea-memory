@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 
 import {
   extractText,
+  isMemoryInitialized,
   isOlderDaemonVersion,
   normalizeExtensionOptions,
   registerTeaMemoryExtension as registerBaseExtension,
@@ -29,7 +30,7 @@ export const SUPPORTED_TARGETS = Object.freeze([
   Object.freeze({ os: "linux", cpu: "arm64", pkg: "@futuretea/tea-memory-linux-arm64", goos: "linux", goarch: "arm64" }),
 ]);
 
-export { extractText, isOlderDaemonVersion, resolveDataDir, resolveProjectId };
+export { extractText, isMemoryInitialized, isOlderDaemonVersion, resolveDataDir, resolveProjectId };
 
 function defaultResolvePkg(specifier) {
   return requireFromHere.resolve(specifier);
@@ -62,15 +63,17 @@ export function resolveBinaryPath(opts = {}) {
 
 /**
  * Registers the tea-memory extension on a @futuretea/tea host API, defaulting
- * `binPath` to the bundled platform binary and `expectedVersion` to this
- * package's version for automatic smooth daemon upgrades.
+ * `binPath` to the bundled platform binary, `expectedVersion` to this
+ * package's version for automatic smooth daemon upgrades, and
+ * `standbyWhenUninitialized` to `true` so uninitialized workspaces stay quiet.
  */
 export function registerTeaMemoryExtension(pi, envOrOpts) {
   const opts = normalizeExtensionOptions(envOrOpts);
   const env = opts.env ?? process.env;
   const binPath = opts.binPath ?? resolveBinaryPath({ env }) ?? undefined;
   const expectedVersion = opts.expectedVersion ?? PACKAGE_VERSION;
-  return registerBaseExtension(pi, { ...opts, env, binPath, expectedVersion });
+  const standbyWhenUninitialized = opts.standbyWhenUninitialized ?? true;
+  return registerBaseExtension(pi, { ...opts, env, binPath, expectedVersion, standbyWhenUninitialized });
 }
 
 export default registerTeaMemoryExtension;

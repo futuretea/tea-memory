@@ -6,10 +6,11 @@
 
 `tea-memory-ext.ts` uses Node.js built-ins only (zero npm dependencies) and connects directly to the loopback `tea-memory` daemon:
 
-- **Per-turn auto-recall**: hooks `pi.on("context")` to query `POST /api/memories/retrieve` (`auto: true`, `agentId: "tea"`, 2.5s timeout) and appends a non-persisted trailing context message (`customType: "tea-memory-recall"`, `display: false`). Never mutates `systemPrompt` in `before_agent_start`, keeping prompt-cache prefixes intact and complying with `no-before-agent-start-system-prompt`.
+- **Per-turn auto-recall with in-place prompt-cache pinning**: hooks `pi.on("context")` to query `POST /api/memories/retrieve` (`auto: true`, `agentId: "tea"`, 2.5s timeout) and pins each turn's non-persisted recall block (`customType: "tea-memory-recall"`, `display: false`) immediately after its originating user message across both intra-turn tool-call loops and subsequent turns. Never mutates `systemPrompt` in `before_agent_start`, keeping multi-turn prompt-cache prefixes byte-identical and complying with `no-before-agent-start-system-prompt`.
 - **After-turn extraction**: hooks `pi.on("agent_end")` to send the last 4 text turns to `POST /api/memories/extract` (`auto: true`, local IANA timezone) in the background without blocking or failing turns.
-- **Quiet by default, visible on degradation**: normal healthy recalls and extractions stay silent; when a key capability degrades (missing LLM skipping extraction, semantic recall fallback/dimension mismatch, daemon unavailable, or extraction HTTP 5xx error), the extension emits at most one warning notification per session pointing to `tea-memory init` or `tea-memory doctor` (reset on `session_start` / `session_tree` / `session_shutdown`).
-- **`/memory` TUI command**: provides `/memory search <query>`, `/memory add <content>`, `/memory list [limit]`, `/memory last` (inspects memories silently recalled on the previous turn with scores and IDs), `/memory status`, `/memory sleep [status|preview|run]`, and `/memory doctor`.
+- **Silent standby when uninitialized**: when `standbyWhenUninitialized: true` (the default in `@futuretea/tea-memory`; `false` for standalone raw `tea-memory-ext.ts`), uninitialized data directories (no `config.json`, `memory.db`, or `daemon.json`) skip auto-recall and extraction with zero daemon spawns and zero warnings; read-only `/memory` commands report a standby hint until `tea-memory init` or `/memory add <fact>` activates it immediately without restarting.
+- **Quiet by default, once-ever setup hints**: normal healthy recalls and extractions stay silent; setup hints (missing local embedding model or unconfigured LLM) are persisted once in `0600` `<dataDir>/.ext-notices.json` (auto-cleared when configured) so they never nag across new sessions, while runtime errors (daemon unavailable, dimension mismatch, extraction HTTP 5xx, failed version-upgrade restart) emit at most one warning per session.
+- **`/memory` TUI command**: provides `/memory search <query>`, `/memory add <content>`, `/memory list [limit]`, `/memory last` (inspects memories silently recalled on the previous turn with scores and IDs), `/memory pause` / `/memory resume` (session-scoped incognito toggle that skips new recall and extraction while keeping already pinned turns intact), `/memory status`, `/memory sleep [status|preview|run]`, and `/memory doctor`.
 - **Worktree-aware project scoping**: resolves linked git worktrees (`.git` `gitdir:` + `commondir`) back to the main repository name so memories stay shared across parallel worktrees, while regular repositories and submodules keep their own project IDs.
 - **Resilience**: honors `TEA_MEMORY_HOME` (and fallback `TEA_MEMORY_DATA_DIR`), supports IPv6 `[::1]` loopback addresses, and recovers once via `execFile` (no `shell: true`) if `daemon.json` is stale after a reboot or token rotation.
 
@@ -34,6 +35,7 @@ registerTeaMemoryExtension(pi, {
   binPath: "/custom/tea-memory-bin",
   enabled: true,
   autoRestartOnVersionMismatch: true,
+  standbyWhenUninitialized: true, // default true in @futuretea/tea-memory
 });
 ```
 

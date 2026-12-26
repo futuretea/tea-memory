@@ -361,3 +361,30 @@ func TestExtractProjectIsolationAndStrictJSONParsing(t *testing.T) {
 		t.Fatalf("expected 0 deletions across projects, got %+v", res.Deleted)
 	}
 }
+
+func TestFormatMemoriesForContextEnforcesWorkspacePrecedence(t *testing.T) {
+	same := true
+	text := FormatMemoriesForContext([]store.ScoredMemory{
+		{
+			Memory: store.Memory{
+				ID:        "m1",
+				Content:   "Prefer zero-CGO Go CLIs",
+				ProjectID: "tea-memory",
+				CreatedAt: "2026-05-01T10:00:00Z",
+				Metadata:  store.MemoryMetadata{Durability: "permanent"},
+			},
+			Score:       0.92,
+			ProjectSame: &same,
+		},
+	}, "tea-memory")
+	for _, want := range []string{
+		"## Relevant Memories",
+		"conflicts with current workspace code, tests, or repository instructions",
+		"trust the current files over the memory",
+		"NOT your complete memory",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("FormatMemoriesForContext missing %q:\n%s", want, text)
+		}
+	}
+}

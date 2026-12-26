@@ -467,7 +467,8 @@ test("tea extension stays silent on healthy turns and warns at most once per ses
     assert.equal(notes[0].level, "warning");
     assert.match(notes[0].msg, /dimension mismatch.*tea-memory doctor/);
 
-    // 4. Unconfigured LLM warns ONCE across repeated turns, then resets on session_start.
+    // 4. Unconfigured LLM is a setup notice: warns ONCE across sessions (persisted in .ext-notices.json),
+    // clears automatically on healthy extraction, and re-arms if later unconfigured again.
     scenario = "no-llm";
     endHandler({ messages: turnMsgs }, extCtx);
     endHandler({ messages: turnMsgs }, extCtx);
@@ -478,9 +479,19 @@ test("tea extension stays silent on healthy turns and warns at most once per ses
     sessionStart({}, extCtx);
     endHandler({ messages: turnMsgs }, extCtx);
     await new Promise((r) => setTimeout(r, 80));
-    assert.equal(notes.length, 3, "expected warning to re-arm after session_start");
+    assert.equal(notes.length, 2, "persisted setup notice must not nag again on a new session");
 
-    // 5. Extract non-reconnectable failures (HTTP 500 or 4xx/timeout) warn as extract:failed, NOT daemon:unavailable.
+    // Healthy extraction clears persisted setup notice so a future regression re-arms it.
+    scenario = "healthy";
+    endHandler({ messages: turnMsgs }, extCtx);
+    await new Promise((r) => setTimeout(r, 80));
+    sessionStart({}, extCtx);
+    scenario = "no-llm";
+    endHandler({ messages: turnMsgs }, extCtx);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(notes.length, 3, "expected setup notice to re-arm after healthy recovery cleared it");
+
+    // 5. Extract non-reconnectable failures (HTTP 500 or 4xx/timeout) warn as extract:failed once per session.
     scenario = "extract-500";
     endHandler({ messages: turnMsgs }, extCtx);
     endHandler({ messages: turnMsgs }, extCtx);
@@ -928,5 +939,244 @@ printf '%s\\n' '{"restarted":true,"version":"0.2.0"}'
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("tea extension supports standbyWhenUninitialized, /memory pause|resume, and in-place multi-turn recall pinning", async () => {
+  // 1. standbyWhenUninitialized stays completely silent without spawning when dataDir has no state.
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "tea-mem-standby-"));
+  const spawnMarker = path.join(emptyDir, "spawned");
+  const fakeBin = path.join(emptyDir, "fake-bin.sh");
+  fs.writeFileSync(fakeBin, `#!/bin/sh\ntouch "${spawnMarker}"\nexit 1\n`, { mode: 0o700 });
+
+  const token = "pin-test-token";
+  let retrieveCalls = 0;
+  let extractCalls = 0;
+  let noModel = true;
+  let emptyNextRetrieve = false;
+  let retrieveDelayMs = 0;
+  const server = http.createServer((req, res) => {
+    if (req.headers["x-tea-memory-token"] !== token) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+      const respond = (payload) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.url === "/api/memories/retrieve") {
+        retrieveCalls += 1;
+        const payload =
+          emptyNextRetrieve || body.message === "Turn 3 empty"
+            ? { context: "", usedMemories: [], byWords: false }
+            : {
+                context: `## Relevant Memories\n1. Recall for ${body.message}`,
+                usedMemories: [{ id: `m-${retrieveCalls}`, content: `Recall for ${body.message}`, score: 0.9 }],
+                byWords: noModel,
+                noEmbeddingModel: noModel,
+                warning: noModel ? "local embedding model is not downloaded" : "",
+              };
+        emptyNextRetrieve = false;
+        if (retrieveDelayMs > 0) {
+          const delay = retrieveDelayMs;
+          retrieveDelayMs = 0;
+          setTimeout(() => respond(payload), delay);
+          return;
+        }
+        respond(payload);
+        return;
+      }
+      if (req.url === "/api/memories/extract") {
+        extractCalls += 1;
+        respond({ created: [], deleted: [] });
+        return;
+      }
+      if (req.url === "/api/memories/status") {
+        respond({ ready: true, activeEmbeddingModel: "local:multilingual-e5-small", needsRebuild: false });
+        return;
+      }
+      if (req.url === "/api/memories/stats") {
+        respond({ total: 2, withVectors: 2, archiveTotal: 0 });
+        return;
+      }
+      respond({});
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = `127.0.0.1:${server.address().port}`;
+
+  try {
+    const { pi, handlers, commands } = createFakePi();
+    registerTeaMemoryExtension(pi, { env: {}, dataDir: emptyDir, binPath: fakeBin, standbyWhenUninitialized: true });
+    const ctxHandler = handlers.get("context");
+    const endHandler = handlers.get("agent_end");
+    const sessionStart = handlers.get("session_start");
+    const sessionTree = handlers.get("session_tree");
+    const cmd = commands.get("memory");
+
+    const notes = [];
+    const extCtx = { cwd: emptyDir, ui: { notify: (msg, level) => notes.push({ msg, level }) } };
+
+    assert.equal(await ctxHandler({ messages: [{ role: "user", content: "Hello" }] }, extCtx), undefined);
+    endHandler({ messages: [{ role: "user", content: "Hello", timestamp: 1 }, { role: "assistant", content: "Hi", timestamp: 2 }] }, extCtx);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(notes.length, 0, `standby must emit zero notices, got ${JSON.stringify(notes)}`);
+    assert.equal(fs.existsSync(spawnMarker), false, "standby must not spawn daemon");
+
+    for (const subCmd of ["status", "list", "search foo", "sleep status"]) {
+      const nBefore = notes.length;
+      await cmd.handler(subCmd, extCtx);
+      assert.equal(notes.length, nBefore + 1);
+      assert.equal(notes[notes.length - 1].level, "info");
+      assert.match(notes[notes.length - 1].msg, /in standby.*tea-memory init/);
+      assert.equal(fs.existsSync(spawnMarker), false, `standby /memory ${subCmd} must not spawn daemon`);
+    }
+
+    // 2. Activating (creating daemon.json) immediately enables recall, in-place turn pinning, and once-ever no-model notice.
+    fs.writeFileSync(path.join(emptyDir, "daemon.json"), JSON.stringify({ pid: process.pid, addr, token }), { mode: 0o600 });
+    const u1 = { role: "user", content: "Turn 1", timestamp: 100 };
+    const t1 = await ctxHandler({ messages: [u1] }, extCtx);
+    assert.equal(t1.messages.length, 2);
+    assert.equal(t1.messages[1].customType, "tea-memory-recall");
+    assert.match(t1.messages[1].content, /Recall for Turn 1/);
+    const r1Timestamp = t1.messages[1].timestamp;
+    assert.equal(retrieveCalls, 1);
+
+    // Tool-call continuation replays pinned R1 in-place right after U1 without calling daemon again.
+    const a1Tool = { role: "assistant", content: [{ type: "toolCall", name: "bash" }] };
+    const t1Res = { role: "toolResult", content: "ok" };
+    const t1Cont = await ctxHandler({ messages: [u1, a1Tool, t1Res] }, extCtx);
+    assert.equal(retrieveCalls, 1, "tool-call continuation must not re-query daemon");
+    assert.equal(t1Cont.messages.length, 4);
+    assert.equal(t1Cont.messages[1].customType, "tea-memory-recall");
+    assert.equal(t1Cont.messages[1].timestamp, r1Timestamp, "pinned recall timestamp must stay byte-identical");
+    assert.equal(t1Cont.messages[2], a1Tool);
+
+    // Turn 2 replays pinned R1 after U1 AND pins R2 after U2 (preserving prefix [U1, R1, A1]).
+    noModel = false;
+    const a1Final = { role: "assistant", content: "Done 1" };
+    const u2 = { role: "user", content: "Turn 2", timestamp: 200 };
+    const t2 = await ctxHandler({ messages: [u1, a1Final, u2] }, extCtx);
+    assert.equal(retrieveCalls, 2);
+    assert.equal(t2.messages.length, 5);
+    assert.equal(t2.messages[0], u1);
+    assert.equal(t2.messages[1].customType, "tea-memory-recall");
+    assert.match(t2.messages[1].content, /Recall for Turn 1/);
+    assert.equal(t2.messages[1].timestamp, r1Timestamp);
+    assert.equal(t2.messages[2], a1Final);
+    assert.equal(t2.messages[3], u2);
+    assert.equal(t2.messages[4].customType, "tea-memory-recall");
+    assert.match(t2.messages[4].content, /Recall for Turn 2/);
+
+    // Turn 3 returns empty recall -> prior pinned recalls R1 and R2 still stay in place, /memory last is empty.
+    const a2Final = { role: "assistant", content: "Done 2" };
+    const u3 = { role: "user", content: "Turn 3 empty", timestamp: 300 };
+    const t3 = await ctxHandler({ messages: [u1, a1Final, u2, a2Final, u3] }, extCtx);
+    assert.equal(t3.messages.length, 7);
+    assert.equal(t3.messages[6], u3);
+    const lastNotes = [];
+    await cmd.handler("last", { cwd: emptyDir, ui: { notify: (msg, level) => lastNotes.push({ msg, level }) } });
+    assert.match(lastNotes[0].msg, /No memories were recalled on the last turn/);
+
+    // 3. /memory pause skips new recall & extraction, clears stale /memory last once a paused turn runs,
+    // survives in-session session_tree branch navigation, and /memory resume restores.
+    const u3b = { role: "user", content: "Turn 3b recalled", timestamp: 350 };
+    await ctxHandler({ messages: [u1, a1Final, u2, a2Final, u3, { role: "assistant", content: "Done 3" }, u3b] }, extCtx);
+    const pauseNotes = [];
+    await cmd.handler("pause", { cwd: emptyDir, ui: { notify: (msg, level) => pauseNotes.push({ msg, level }) } });
+    assert.match(pauseNotes[0].msg, /paused for this session/);
+    const statusPaused = [];
+    await cmd.handler("status", { cwd: emptyDir, ui: { notify: (msg, level) => statusPaused.push({ msg, level }) } });
+    assert.match(statusPaused[0].msg, /paused=true/);
+
+    // Before a paused turn runs, /memory last still reflects Turn 3b.
+    const lastBeforePausedTurn = [];
+    await cmd.handler("last", { cwd: emptyDir, ui: { notify: (msg, level) => lastBeforePausedTurn.push({ msg, level }) } });
+    assert.match(lastBeforePausedTurn[0].msg, /Recall for Turn 3b recalled/);
+
+    const a3bFinal = { role: "assistant", content: "Done 3b" };
+    const u4 = { role: "user", content: "Turn 4 paused", timestamp: 400 };
+    const callsBeforePause = retrieveCalls;
+    const t4 = await ctxHandler({ messages: [u1, a1Final, u2, a2Final, u3, { role: "assistant", content: "Done 3" }, u3b, a3bFinal, u4] }, extCtx);
+    assert.equal(retrieveCalls, callsBeforePause, "paused session must not query daemon for new turns");
+    assert.equal(t4.messages.length, 12, "earlier pinned recalls R1, R2, R3b stay intact while Turn 4 gets none");
+    const lastAfterPausedTurn = [];
+    await cmd.handler("last", { cwd: emptyDir, ui: { notify: (msg, level) => lastAfterPausedTurn.push({ msg, level }) } });
+    assert.match(lastAfterPausedTurn[0].msg, /No memories were recalled on the last turn/, "paused turn must clear stale /memory last");
+
+    // Image-only follow-up user turn after a paused/answered turn must preserve earlier pins without retroactively recalling u4.
+    const a4Final = { role: "assistant", content: "Reply 4", timestamp: 401 };
+    endHandler({ messages: [u4, a4Final] }, extCtx);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(extractCalls, 0, "paused session must skip extraction");
+
+    const resumeNotes = [];
+    await cmd.handler("resume", { cwd: emptyDir, ui: { notify: (msg, level) => resumeNotes.push({ msg, level }) } });
+    assert.match(resumeNotes[0].msg, /resumed for this session/);
+    const u5Image = { role: "user", content: [{ type: "image", data: "abc" }], timestamp: 450 };
+    const callsBeforeImage = retrieveCalls;
+    const t5Img = await ctxHandler({ messages: [u1, a1Final, u2, a2Final, u3, { role: "assistant", content: "Done 3" }, u3b, a3bFinal, u4, a4Final, u5Image] }, extCtx);
+    assert.equal(retrieveCalls, callsBeforeImage, "image-only user turn must not scan back and retroactively recall u4");
+    assert.equal(t5Img.messages.length, 14, "earlier pinned recalls R1, R2, R3b must still be preserved on image-only turn");
+
+    // Re-query returning empty (e.g. after switching project/cwd) must clear any stale pin at pinKey.
+    emptyNextRetrieve = true;
+    const tRequery = await ctxHandler({ messages: [u1] }, { cwd: path.join(emptyDir, "other-project") });
+    assert.equal(tRequery, undefined, "empty re-query must clear stale pin at pinKey");
+
+    // session_tree branch navigation keeps /memory pause active (only session_start/session_shutdown unpause).
+    await cmd.handler("pause", { cwd: emptyDir, ui: { notify: () => {} } });
+    sessionTree({}, extCtx);
+    const callsAfterTree = retrieveCalls;
+    await ctxHandler({ messages: [{ role: "user", content: "After branch switch", timestamp: 460 }] }, extCtx);
+    assert.equal(retrieveCalls, callsAfterTree, "session_tree must not silently lift /memory pause");
+    endHandler({ messages: [u4, a4Final] }, extCtx);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(extractCalls, 0, "session_tree must keep extraction paused");
+
+    await cmd.handler("resume", { cwd: emptyDir, ui: { notify: () => {} } });
+    endHandler({ messages: [u4, a4Final] }, extCtx);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(extractCalls, 1, "resumed session must re-enable extraction");
+
+    // In-flight context recall across session_start must not pollute the new session (sessionEpoch guard).
+    retrieveDelayMs = 80;
+    const pendingTurn = ctxHandler({ messages: [{ role: "user", content: "Stale slow turn", timestamp: 470 }] }, extCtx);
+    await new Promise((r) => setTimeout(r, 20));
+    sessionStart({}, extCtx);
+    const staleOut = await pendingTurn;
+    assert.equal(staleOut, undefined, "in-flight recall from previous session epoch must be discarded");
+    const lastAfterStale = [];
+    await cmd.handler("last", { cwd: emptyDir, ui: { notify: (msg, level) => lastAfterStale.push({ msg, level }) } });
+    assert.match(lastAfterStale[0].msg, /No memories were recalled on the last turn/);
+
+    // 4. Persisted recall:no-model notice fired once on Turn 1, cleared on Turn 2 healthy recall,
+    // and stays silent across a new session once set again.
+    const setupNotes = notes.filter((n) => /lexical fallback/.test(n.msg));
+    assert.equal(setupNotes.length, 1);
+    noModel = true;
+    sessionStart({}, extCtx);
+    await ctxHandler({ messages: [{ role: "user", content: "Fresh session 1", timestamp: 500 }] }, extCtx);
+    sessionStart({}, extCtx);
+    await ctxHandler({ messages: [{ role: "user", content: "Fresh session 2", timestamp: 600 }] }, extCtx);
+    assert.equal(notes.filter((n) => /lexical fallback/.test(n.msg)).length, 2, "no-model setup notice must persist across sessions once shown");
+
+    // 5. Dangling symlink .ext-notices.json is never followed or replaced.
+    const noticePath = path.join(emptyDir, ".ext-notices.json");
+    const outsideTarget = path.join(emptyDir, "outside-dangling-target.json");
+    fs.rmSync(noticePath, { force: true });
+    fs.symlinkSync(outsideTarget, noticePath);
+    sessionStart({}, extCtx);
+    await ctxHandler({ messages: [{ role: "user", content: "Fresh session 3", timestamp: 700 }] }, extCtx);
+    assert.equal(fs.existsSync(outsideTarget), false, "dangling .ext-notices.json symlink must never be written through");
+    assert.equal(fs.lstatSync(noticePath).isSymbolicLink(), true, "dangling .ext-notices.json symlink must not be replaced");
+  } finally {
+    server.close();
+    fs.rmSync(emptyDir, { recursive: true, force: true });
   }
 });

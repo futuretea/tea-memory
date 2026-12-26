@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 
 	"github.com/futuretea/tea-memory/internal/config"
 	"github.com/futuretea/tea-memory/internal/daemon"
@@ -219,44 +222,125 @@ func cmdConfig(gf *appFlags, cfg *config.Config, args []string) error {
 		writeJSONOut(gf.stdout, cfg.SanitizedMap())
 		return nil
 	case "set":
-		if len(args) != 3 {
-			return errors.New("usage: tea-memory config set <key> <value>")
-		}
-		// Load file-only config so transient process env overrides are never persisted.
-		fileCfg, err := config.LoadFile(cfg.DataDir)
-		if err != nil {
-			return err
-		}
-		key, val := args[1], args[2]
-		switch key {
-		case "listenAddr":
-			if err := config.ValidateLoopbackAddr(val); err != nil {
-				return err
-			}
-			fileCfg.ListenAddr = val
-		case "reuseTeaAuth":
-			fileCfg.ReuseTeaAuth = val == "true" || val == "1"
-		case "memory.embeddingModel":
-			fileCfg.Memory.EmbeddingModel = val
-		case "memory.llmModel":
-			fileCfg.Memory.LLMModel = val
-		case "memory.enabled":
-			fileCfg.Memory.Enabled = val == "true" || val == "1"
-		case "memory.queryRewriting":
-			fileCfg.Memory.QueryRewriting = val == "true" || val == "1"
-		default:
-			return fmt.Errorf("unsupported config key %q", key)
-		}
-		if err := config.Save(fileCfg); err != nil {
-			return err
-		}
-		if gf.asJSON {
-			writeJSONOut(gf.stdout, fileCfg.SanitizedMap())
-			return nil
-		}
-		fmt.Fprintf(gf.stdout, "Saved %s = %s\n", key, val)
-		return nil
+		return cmdConfigSet(gf, cfg, args)
 	default:
 		return fmt.Errorf("unknown config subcommand %q", sub)
 	}
+}
+
+func cmdConfigSet(gf *appFlags, cfg *config.Config, args []string) error {
+	if len(args) != 3 {
+		return errors.New("usage: tea-memory config set <key> <value>")
+	}
+	// Load file-only config so transient process env overrides are never persisted.
+	fileCfg, err := config.LoadFile(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	key, val := args[1], args[2]
+	if err := applyConfigSet(fileCfg, key, val); err != nil {
+		return err
+	}
+	if err := config.Save(fileCfg); err != nil {
+		return err
+	}
+	if gf.asJSON {
+		writeJSONOut(gf.stdout, fileCfg.SanitizedMap())
+		return nil
+	}
+	fmt.Fprintf(gf.stdout, "Saved %s = %s\n", key, val)
+	return nil
+}
+
+func parseConfigBool(key, val string) (bool, error) {
+	b, err := strconv.ParseBool(strings.TrimSpace(val))
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean value %q for %s", val, key)
+	}
+	return b, nil
+}
+
+var configSetters = map[string]func(*config.Config, string) error{
+	"listenAddr": func(c *config.Config, val string) error {
+		if err := config.ValidateLoopbackAddr(val); err != nil {
+			return err
+		}
+		c.ListenAddr = val
+		return nil
+	},
+	"reuseTeaAuth": func(c *config.Config, val string) error {
+		b, err := parseConfigBool("reuseTeaAuth", val)
+		if err != nil {
+			return err
+		}
+		c.ReuseTeaAuth = b
+		return nil
+	},
+	"memory.embeddingModel": func(c *config.Config, val string) error {
+		c.Memory.EmbeddingModel = val
+		return nil
+	},
+	"memory.llmModel": func(c *config.Config, val string) error {
+		c.Memory.LLMModel = val
+		return nil
+	},
+	"memory.enabled": func(c *config.Config, val string) error {
+		b, err := parseConfigBool("memory.enabled", val)
+		if err != nil {
+			return err
+		}
+		c.Memory.Enabled = b
+		return nil
+	},
+	"memory.autoRetrieve": func(c *config.Config, val string) error {
+		b, err := parseConfigBool("memory.autoRetrieve", val)
+		if err != nil {
+			return err
+		}
+		c.Memory.AutoRetrieve = b
+		return nil
+	},
+	"memory.autoSummarize": func(c *config.Config, val string) error {
+		b, err := parseConfigBool("memory.autoSummarize", val)
+		if err != nil {
+			return err
+		}
+		c.Memory.AutoSummarize = b
+		return nil
+	},
+	"memory.queryRewriting": func(c *config.Config, val string) error {
+		b, err := parseConfigBool("memory.queryRewriting", val)
+		if err != nil {
+			return err
+		}
+		c.Memory.QueryRewriting = b
+		return nil
+	},
+	"memory.similarityThreshold": func(c *config.Config, val string) error {
+		f, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1 {
+			return fmt.Errorf("invalid similarityThreshold %q (expected 0..1)", val)
+		}
+		if f == 0 {
+			f = 0
+		}
+		c.Memory.SimilarityThreshold = f
+		return nil
+	},
+	"memory.maxRetrievedMemories": func(c *config.Config, val string) error {
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || n < 1 || n > 20 {
+			return fmt.Errorf("invalid maxRetrievedMemories %q (expected 1..20)", val)
+		}
+		c.Memory.MaxRetrievedMemories = n
+		return nil
+	},
+}
+
+func applyConfigSet(c *config.Config, key, val string) error {
+	fn, ok := configSetters[key]
+	if !ok {
+		return fmt.Errorf("unsupported config key %q", key)
+	}
+	return fn(c, val)
 }
