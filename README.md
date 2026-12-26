@@ -27,11 +27,19 @@ npm install -g @futuretea/tea-memory
 
 ### Via GitHub Releases or Go Source
 
-- Download a prebuilt archive (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`) with `SHA256SUMS` from [GitHub Releases](https://github.com/futuretea/tea-memory/releases).
+- Download a prebuilt archive (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`) with `SHA256SUMS.txt` from [GitHub Releases](https://github.com/futuretea/tea-memory/releases).
 - Or build from source with Go `1.26+` (no C compiler needed):
 
 ```bash
 go install github.com/futuretea/tea-memory/cmd/tea-memory@latest
+```
+
+### AI Agent Skill
+
+This repository ships a standalone Agent Skill at [skills/tea-memory/SKILL.md](./skills/tea-memory/SKILL.md) so AI coding agents (Claude Code, Codex, AGY, Cursor) apply consistent recall/save hygiene, worktree project scoping, safe `init`/`doctor`/`rebuild`/`sleep` workflows, and credential guardrails:
+
+```bash
+npx skills add futuretea/tea-memory --skill tea-memory -g
 ```
 
 ## Quick Start
@@ -91,7 +99,7 @@ make ci
 |----------|----------|---------|
 | Operators & CLI users | [docs/cli-and-config.md](./docs/cli-and-config.md) | Complete CLI reference, `config.json` defaults, environment variables, local models, and troubleshooting |
 | Integrators & platform engineers | [docs/api-and-mcp.md](./docs/api-and-mcp.md) | Loopback HTTP API routes, bearer auth discovery, and MCP JSON-RPC 2.0 tools |
-| `@futuretea/tea` & MCP users | [integrations/tea/README.md](./integrations/tea/README.md) | Embedded `@futuretea/tea-memory` npm package, symlink install, `/memory` TUI command, and MCP snippets |
+| `@futuretea/tea` & MCP users | [integrations/tea/README.md](./integrations/tea/README.md) & [skills/tea-memory/SKILL.md](./skills/tea-memory/SKILL.md) | Embedded `@futuretea/tea-memory` npm package, symlink install, `/memory` TUI command, MCP snippets, and standalone Agent Skill |
 | Developers & contributors | [docs/architecture.md](./docs/architecture.md) & [CONTRIBUTING.md](./CONTRIBUTING.md) | Architecture overview, development workflow, and PR checklist |
 | Reviewers & maintainers | [CONTRACT.md](./CONTRACT.md), [REVIEW.md](./REVIEW.md) & [SECURITY.md](./SECURITY.md) | Normative module DAG, single-entry safety primitives, review standard, and vulnerability reporting |
 

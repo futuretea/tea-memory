@@ -198,6 +198,7 @@ docs:
     - "integrations/**/*.md"
     - "internal/**/*.md"
     - "npm/**/*.md"
+    - "skills/**/*.md"
 
 size:
   enabled: true

@@ -39,6 +39,11 @@ jobs:
       - name: Offline lexical retrieval eval
         run: make eval
 
+      - name: Architecture and contract gate (tea-guard)
+        run: |
+          npx --yes @futuretea/tea-guard@0.12.0 check --all --format github
+          npx --yes @futuretea/tea-guard@0.12.0 test --format agent
+
       - name: Secret scan (gitleaks)
         env:
           GITLEAKS_VERSION: "8.24.2"
@@ -47,8 +52,10 @@ jobs:
             | tar -xz -C /tmp gitleaks
           /tmp/gitleaks detect --source . --no-git
 
-      - name: Verify zero-CGO 4-platform builds and npm package staging
+      - name: Verify zero-CGO 4-platform builds, npm staging, and CLI shim smoke test
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist/bin
           for target in darwin/arm64/darwin-arm64 darwin/amd64/darwin-x64 linux/amd64/linux-x64 linux/arm64/linux-arm64; do
             IFS=/ read -r goos goarch id <<< "$target"
@@ -56,9 +63,17 @@ jobs:
               go build -trimpath -ldflags "-s -w -X main.version=0.0.0-ci" \
               -o "dist/bin/tea-memory-${id}" ./cmd/tea-memory
           done
-          ./dist/bin/tea-memory-linux-x64 version --json
+
           node scripts/stage-npm-packages.mjs --version 0.0.0-ci --bin-dir dist/bin --out dist/npm
           for dir in dist/npm/tea-memory-*; do
             npm pack --dry-run "$dir"
           done
           npm pack --dry-run dist/npm/tea-memory
+
+          # Smoke-test staged npm CLI shim through a real node_modules/@futuretea layout.
+          mkdir -p dist/smoke/node_modules/@futuretea
+          cp -R dist/npm/tea-memory dist/smoke/node_modules/@futuretea/tea-memory
+          cp -R dist/npm/tea-memory-linux-x64 dist/smoke/node_modules/@futuretea/tea-memory-linux-x64
+          out="$(node dist/smoke/node_modules/@futuretea/tea-memory/bin/tea-memory.mjs version --json)"
+          printf '%s\n' "$out"
+          printf '%s' "$out" | grep -Fq '"0.0.0-ci"'

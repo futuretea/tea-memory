@@ -16,15 +16,20 @@ on:
         default: false
         type: boolean
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  release:
+  verify-and-build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      id-token: write
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      npm_tag: ${{ steps.meta.outputs.npm_tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish_npm: ${{ steps.meta.outputs.publish_npm }}
+      create_gh_release: ${{ steps.meta.outputs.create_gh_release }}
     steps:
       - uses: actions/checkout@v4
 
@@ -36,7 +41,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
 
       - name: Resolve and validate release version
         id: meta
@@ -47,6 +51,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PUBLISH_NPM: ${{ inputs.publish_npm }}
         run: |
+          set -euo pipefail
           if [ "$EVENT_NAME" = "push" ]; then
             ver="${REF_NAME#v}"
             publish_npm="true"
@@ -61,29 +66,39 @@ jobs:
             exit 1
           fi
           npm_tag="latest"
-          is_prerelease="false"
+          prerelease="false"
           if [[ "$ver" == *-* ]]; then
             npm_tag="next"
-            is_prerelease="true"
+            prerelease="true"
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "tag=v$ver" >> "$GITHUB_OUTPUT"
           echo "npm_tag=$npm_tag" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
           echo "publish_npm=$publish_npm" >> "$GITHUB_OUTPUT"
           echo "create_gh_release=$create_gh_release" >> "$GITHUB_OUTPUT"
 
-      - name: Run verification suite
+      - name: Run full verification suite
+        env:
+          GITLEAKS_VERSION: "8.24.2"
         run: |
           go vet ./...
           go test -race -count=1 ./...
           node --test integrations/tea/tea-memory-ext.test.mjs npm/tea-memory/package.test.mjs
           make eval
+          npx --yes @futuretea/tea-guard@0.12.0 check --all --format github
+          npx --yes @futuretea/tea-guard@0.12.0 test --format agent
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --no-git
 
       - name: Build zero-CGO binaries and release archives
+        shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          set -euo pipefail
           mkdir -p dist/bin dist/release
           for target in darwin/arm64/darwin-arm64 darwin/amd64/darwin-x64 linux/amd64/linux-x64 linux/arm64/linux-arm64; do
             IFS=/ read -r goos goarch id <<< "$target"
@@ -96,47 +111,139 @@ jobs:
             cp "$bin" "$stage/tea-memory"
             chmod 0755 "$stage/tea-memory"
             cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-            tar -czf "dist/release/tea-memory_${VERSION}_${id}.tar.gz" -C "$stage" tea-memory LICENSE THIRD_PARTY_NOTICES.md
+            tar -czf "dist/release/tea-memory-${TAG}-${id}.tar.gz" -C "$stage" tea-memory LICENSE THIRD_PARTY_NOTICES.md
           done
-          (cd dist/release && sha256sum *.tar.gz > SHA256SUMS)
-          ./dist/bin/tea-memory-linux-x64 version --json
+          (cd dist/release && sha256sum tea-memory-*.tar.gz > SHA256SUMS.txt)
 
-      - name: Stage and dry-run verify npm packages
+      - name: Stage npm packages, dry-run pack, and smoke-test CLI shim
+        shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
+          set -euo pipefail
           node scripts/stage-npm-packages.mjs --version "$VERSION" --bin-dir dist/bin --out dist/npm
           for dir in dist/npm/tea-memory-*; do
             npm pack --dry-run "$dir"
           done
           npm pack --dry-run dist/npm/tea-memory
 
-      - name: Publish GitHub Release
-        if: steps.meta.outputs.create_gh_release == 'true'
+          mkdir -p dist/smoke/node_modules/@futuretea
+          cp -R dist/npm/tea-memory dist/smoke/node_modules/@futuretea/tea-memory
+          cp -R dist/npm/tea-memory-linux-x64 dist/smoke/node_modules/@futuretea/tea-memory-linux-x64
+          out="$(node dist/smoke/node_modules/@futuretea/tea-memory/bin/tea-memory.mjs version --json)"
+          printf '%s\n' "$out"
+          printf '%s' "$out" | grep -Fq "\"${VERSION}\""
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-archives
+          path: dist/release/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: dist/npm
+          if-no-files-found: error
+
+  github-release:
+    needs: verify-and-build
+    if: needs.verify-and-build.outputs.create_gh_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-archives
+          path: dist/release
+
+      - name: Create GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          TAG: ${{ needs.verify-and-build.outputs.tag }}
+          PRERELEASE: ${{ needs.verify-and-build.outputs.prerelease }}
         run: |
+          set -euo pipefail
           flags=(--title "$TAG" --generate-notes)
-          if [ "$IS_PRERELEASE" = "true" ]; then
+          if [ "$PRERELEASE" = "true" ]; then
             flags+=(--prerelease)
           fi
           gh release create "$TAG" dist/release/* "${flags[@]}"
 
-      - name: Publish npm platform packages and @futuretea/tea-memory
-        if: steps.meta.outputs.publish_npm == 'true'
+  publish-npm:
+    needs: [verify-and-build, github-release]
+    if: ${{ !cancelled() && needs.verify-and-build.result == 'success' && needs.verify-and-build.outputs.publish_npm == 'true' && (needs.verify-and-build.outputs.create_gh_release != 'true' || needs.github-release.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: dist/npm
+
+      - name: Publish platform packages then @futuretea/tea-memory
+        shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_TAG: ${{ steps.meta.outputs.npm_tag }}
+          NPM_TAG: ${{ needs.verify-and-build.outputs.npm_tag }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
+          set -euo pipefail
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN secret is not configured; skipping npm publish." >&2
+            echo "::warning::NPM_TOKEN secret is not configured; skipping npm publish."
             exit 0
           fi
+          # Restore executable bits after actions/download-artifact zip extraction.
+          chmod 0755 dist/npm/tea-memory-*/bin/tea-memory dist/npm/tea-memory/bin/tea-memory.mjs
+
+          publish_args=(--access public --tag "$NPM_TAG")
+          if [ "$REPO_PRIVATE" != "true" ]; then
+            publish_args+=(--provenance)
+          fi
           # Publish platform packages first so optionalDependencies resolve cleanly.
-          for dir in dist/npm/tea-memory-darwin-arm64 dist/npm/tea-memory-darwin-x64 dist/npm/tea-memory-linux-x64 dist/npm/tea-memory-linux-arm64; do
-            npm publish "$dir" --access public --provenance --tag "$NPM_TAG"
+          for dir in \
+            dist/npm/tea-memory-darwin-arm64 \
+            dist/npm/tea-memory-darwin-x64 \
+            dist/npm/tea-memory-linux-x64 \
+            dist/npm/tea-memory-linux-arm64; do
+            (cd "$dir" && npm publish "${publish_args[@]}")
           done
-          npm publish dist/npm/tea-memory --access public --provenance --tag "$NPM_TAG"
+          (cd dist/npm/tea-memory && npm publish "${publish_args[@]}")
+
+  publish-homebrew:
+    name: Trigger Homebrew Tap Sync
+    needs: [verify-and-build, github-release]
+    if: needs.verify-and-build.outputs.create_gh_release == 'true' && needs.verify-and-build.outputs.prerelease != 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Dispatch release-published event to futuretea/homebrew-tap
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not configured; futuretea/homebrew-tap will sync on schedule or manual workflow_dispatch."
+            exit 0
+          fi
+          payload="$(jq -n --arg formula "tea-memory" --arg tag "$RELEASE_TAG" \
+            '{event_type: "release-published", client_payload: {formula: $formula, tag: $tag}}')"
+          curl --fail-with-body -sS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/futuretea/homebrew-tap/dispatches" \
+            -d "$payload"
