@@ -16,6 +16,13 @@ Local semantic memory service in pure Go (zero CGO). A single binary provides an
 
 ## Installation
 
+### Via Homebrew (macOS and Linux)
+
+```bash
+brew install futuretea/tap/tea-memory
+tea-memory --version
+```
+
 ### Via npm (macOS `arm64`/`x64`, Linux `x64`/`arm64`)
 
 ```bash
