@@ -1,0 +1,142 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release semver without leading v (e.g. 0.1.0)"
+        required: true
+        type: string
+      publish_npm:
+        description: "Publish @futuretea/tea-memory and platform packages to npm"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH_NPM: ${{ inputs.publish_npm }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            ver="${REF_NAME#v}"
+            publish_npm="true"
+            create_gh_release="true"
+          else
+            ver="${INPUT_VERSION#v}"
+            publish_npm="$INPUT_PUBLISH_NPM"
+            create_gh_release="false"
+          fi
+          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: invalid semver version" >&2
+            exit 1
+          fi
+          npm_tag="latest"
+          is_prerelease="false"
+          if [[ "$ver" == *-* ]]; then
+            npm_tag="next"
+            is_prerelease="true"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+          echo "npm_tag=$npm_tag" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
+          echo "publish_npm=$publish_npm" >> "$GITHUB_OUTPUT"
+          echo "create_gh_release=$create_gh_release" >> "$GITHUB_OUTPUT"
+
+      - name: Run verification suite
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          node --test integrations/tea/tea-memory-ext.test.mjs npm/tea-memory/package.test.mjs
+          make eval
+
+      - name: Build zero-CGO binaries and release archives
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist/bin dist/release
+          for target in darwin/arm64/darwin-arm64 darwin/amd64/darwin-x64 linux/amd64/linux-x64 linux/arm64/linux-arm64; do
+            IFS=/ read -r goos goarch id <<< "$target"
+            bin="dist/bin/tea-memory-${id}"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+              -o "$bin" ./cmd/tea-memory
+            stage="dist/archive/${id}"
+            mkdir -p "$stage"
+            cp "$bin" "$stage/tea-memory"
+            chmod 0755 "$stage/tea-memory"
+            cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+            tar -czf "dist/release/tea-memory_${VERSION}_${id}.tar.gz" -C "$stage" tea-memory LICENSE THIRD_PARTY_NOTICES.md
+          done
+          (cd dist/release && sha256sum *.tar.gz > SHA256SUMS)
+          ./dist/bin/tea-memory-linux-x64 version --json
+
+      - name: Stage and dry-run verify npm packages
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node scripts/stage-npm-packages.mjs --version "$VERSION" --bin-dir dist/bin --out dist/npm
+          for dir in dist/npm/tea-memory-*; do
+            npm pack --dry-run "$dir"
+          done
+          npm pack --dry-run dist/npm/tea-memory
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.create_gh_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          flags=(--title "$TAG" --generate-notes)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/release/* "${flags[@]}"
+
+      - name: Publish npm platform packages and @futuretea/tea-memory
+        if: steps.meta.outputs.publish_npm == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TAG: ${{ steps.meta.outputs.npm_tag }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish." >&2
+            exit 0
+          fi
+          # Publish platform packages first so optionalDependencies resolve cleanly.
+          for dir in dist/npm/tea-memory-darwin-arm64 dist/npm/tea-memory-darwin-x64 dist/npm/tea-memory-linux-x64 dist/npm/tea-memory-linux-arm64; do
+            npm publish "$dir" --access public --provenance --tag "$NPM_TAG"
+          done
+          npm publish dist/npm/tea-memory --access public --provenance --tag "$NPM_TAG"

@@ -1,0 +1,461 @@
+{
+  "memories": [
+    {
+      "key": "flock-single-daemon",
+      "projectId": "repo-cli",
+      "tags": ["daemon", "concurrency"],
+      "content": "Use kernel advisory flock on daemon.lock so only one background HTTP server and daily sleep scheduler runs per data directory."
+    },
+    {
+      "key": "zero-cgo-sqlite",
+      "projectId": "repo-cli",
+      "tags": ["go", "sqlite"],
+      "content": "Build the binary with CGO_ENABLED=0 using modernc.org/sqlite in WAL mode with busy_timeout=5000 and BEGIN IMMEDIATE WriteTx transactions."
+    },
+    {
+      "key": "pragma-data-version",
+      "projectId": "repo-cli",
+      "tags": ["sqlite", "cache"],
+      "content": "Flat float32 embedCache validates snapshot coherency using PRAGMA data_version, writeGen, row count, max updated_at, and min/max dims."
+    },
+    {
+      "key": "dim-mismatch-fallback",
+      "projectId": "repo-cli",
+      "tags": ["search", "embeddings"],
+      "content": "When query vector length differs from stored embeddings or mixedDims is detected, search falls back to CJK lexical ranking and warns the user to run rebuild."
+    },
+    {
+      "key": "rewrite-breaker-env",
+      "projectId": "repo-cli",
+      "tags": ["search", "llm"],
+      "content": "Query rewriting enforces a 1.5s latency budget and trips a 30-minute circuit breaker after 3 timeouts; set TEA_MEMORY_REWRITE_ALWAYS=1 to bypass the cooldown."
+    },
+    {
+      "key": "err-model-not-downloaded",
+      "projectId": "repo-cli",
+      "tags": ["embeddings", "architecture"],
+      "content": "internal/memory must never import internal/localembed directly; detect missing local ONNX artifacts via embeddings.ErrModelNotDownloaded."
+    },
+    {
+      "key": "wait-lock-released",
+      "projectId": "repo-cli",
+      "tags": ["daemon", "lifecycle"],
+      "content": "Graceful daemon stop calls authenticated POST /api/shutdown and waits via zero-side-effect IsLockHeld and WaitLockReleased until daemon.lock is freed."
+    },
+    {
+      "key": "async-202-conflict-409",
+      "projectId": "repo-cli",
+      "tags": ["daemon", "http"],
+      "content": "POST /api/memories/rebuild and POST /api/memories/sleep/run return 202 Accepted and reject concurrent jobs with 409 Conflict including currentRunId."
+    },
+    {
+      "key": "sleep-archive-restore-zh",
+      "projectId": "repo-cli",
+      "tags": ["sleep", "archive"],
+      "content": "夜间三层整理删除的记忆会先软归档到 memory_archive 表，30 天保留期内可通过 archive restore 命令无损恢复。"
+    },
+    {
+      "key": "tea-ext-no-system-prompt-zh",
+      "projectId": "repo-cli",
+      "tags": ["tea", "extension"],
+      "content": "@futuretea/tea 扩展禁止在 before_agent_start 钩子里改写 systemPrompt，必须通过 context 钩子追加 display:false 尾部消息，以保护 prompt cache 前缀命中。"
+    },
+    {
+      "key": "reuse-tea-auth-optin-zh",
+      "projectId": "repo-cli",
+      "tags": ["security", "auth"],
+      "content": "默认严禁隐式读取 ~/.tea/auth.json，只有用户显式开启 reuseTeaAuth 或在 init 中确认授权后才允许只读复用官方 provider 凭据。"
+    },
+    {
+      "key": "refuse-symlinks-download-zh",
+      "projectId": "repo-cli",
+      "tags": ["security", "models"],
+      "content": "本地 ONNX 模型下载前必须沿 cacheDir 逐级执行 refuseSymlinks 校验，拒绝任何符号链接和路径穿越，并使用临时文件原子重命名。"
+    },
+    {
+      "key": "redact-before-truncate-zh",
+      "projectId": "repo-cli",
+      "tags": ["security", "redaction"],
+      "content": "所有记忆内容在截断、写入 SQLite 以及发送到远端 LLM 或 Embedding 接口前，必须先经过 redact.Text 脱敏 PEM 私钥和 Bearer token。"
+    },
+    {
+      "key": "cjk-multilingual-model-zh",
+      "projectId": "repo-cli",
+      "tags": ["embeddings", "cjk"],
+      "content": "中文和代码混合场景推荐下载 multilingual-e5-small（约 118 MB），纯英文轻量环境可选 all-MiniLM-L6-v2（约 23 MB）。"
+    },
+    {
+      "key": "config-loadfile-env-zh",
+      "projectId": "repo-cli",
+      "tags": ["config"],
+      "content": "config set 和 init 修改磁盘配置时必须使用 config.LoadFile 读取，绝不能把当前 shell 的瞬态 TEA_MEMORY_* 环境变量写进 config.json。"
+    },
+    {
+      "key": "mcp-stdio-stdout-zh",
+      "projectId": "repo-cli",
+      "tags": ["mcp"],
+      "content": "MCP stdio 传输模式下 stdout 只能输出 JSON-RPC 帧（单帧上限 4 MiB），任何诊断日志都必须输出到 stderr 避免污染协议流。"
+    },
+    {
+      "key": "payments-db-postgres",
+      "projectId": "repo-payments",
+      "tags": ["database", "payments"],
+      "content": "The payments service uses PostgreSQL 16 with serializable isolation for ledger postings and pgxpool max 32 connections."
+    },
+    {
+      "key": "payments-deploy-window",
+      "projectId": "repo-payments",
+      "tags": ["deploy", "ops"],
+      "content": "Deployments to repo-payments production require a two-person approval and are frozen every Friday after 15:00 UTC."
+    },
+    {
+      "key": "cli-deploy-release",
+      "projectId": "repo-cli",
+      "tags": ["deploy", "ops"],
+      "content": "Deployments for repo-cli publish cross-compiled static Go binaries via GitHub Releases with SHA-256 checksums."
+    },
+    {
+      "key": "payments-retry-idempotency",
+      "projectId": "repo-payments",
+      "tags": ["payments", "api"],
+      "content": "Every charge creation request in repo-payments must include an Idempotency-Key UUID header valid for 24 hours to prevent double billing."
+    },
+    {
+      "key": "web-testing-playwright",
+      "projectId": "repo-web",
+      "tags": ["testing", "frontend"],
+      "content": "Run frontend end-to-end checkout flows with Playwright headless Chromium and mock Stripe webhooks locally."
+    },
+    {
+      "key": "cli-testing-race",
+      "projectId": "repo-cli",
+      "tags": ["testing", "go"],
+      "content": "Always run go test -race -count=1 ./... and node --test integrations/tea/tea-memory-ext.test.mjs before finishing any CLI or daemon change."
+    },
+    {
+      "key": "payments-testing-containers",
+      "projectId": "repo-payments",
+      "tags": ["testing", "payments"],
+      "content": "Integration tests in repo-payments spin up ephemeral PostgreSQL containers via testcontainers-go and verify ledger balance invariants."
+    },
+    {
+      "key": "user-comm-style-zh",
+      "projectId": "",
+      "tags": ["preference"],
+      "content": "与用户沟通默认使用简洁中文，代码注释和 git commit message 一律使用英文。"
+    },
+    {
+      "key": "no-git-push-without-ask-zh",
+      "projectId": "",
+      "tags": ["preference", "git"],
+      "content": "未经用户明确授权不得执行 git push 或改写远程分支历史，提交前需确认变更范围。"
+    },
+    {
+      "key": "ollama-keyless-loopback",
+      "projectId": "repo-cli",
+      "tags": ["llm", "ollama"],
+      "content": "Custom local providers like ollama on 127.0.0.1:11434 may omit apiKey without falling back to OPENAI_API_KEY."
+    },
+    {
+      "key": "layer3-zero-wipe-guard",
+      "projectId": "repo-cli",
+      "tags": ["sleep", "safety"],
+      "content": "Layer 3 sleep synthesis rejects any LLM merge proposal that attempts to delete every member of a cluster with zero synthesized replacements."
+    },
+    {
+      "key": "ipv6-url-object-node",
+      "projectId": "repo-cli",
+      "tags": ["tea", "networking"],
+      "content": "In Node.js http.request, pass a URL object directly instead of hostname string so IPv6 loopback addresses like [::1]:23101 connect cleanly."
+    },
+    {
+      "key": "docker-compose-redis-distractor",
+      "projectId": "repo-payments",
+      "tags": ["cache", "redis"],
+      "content": "Local development uses Redis 7 in docker-compose for rate-limiting payment webhook retries with a 60s sliding window."
+    },
+    {
+      "key": "graphql-schema-distractor",
+      "projectId": "repo-web",
+      "tags": ["api", "frontend"],
+      "content": "The web dashboard consumes GraphQL persisted queries generated into src/generated/graphql.ts during pnpm build."
+    },
+    {
+      "key": "sqlite-busy-5041",
+      "projectId": "repo-cli",
+      "tags": ["sqlite", "error"],
+      "content": "Error code E_WAL_BUSY_5041 indicates SQLite busy_timeout expired under write lock contention; serialize writes through WriteTx."
+    },
+    {
+      "key": "sqlite-corrupt-5099",
+      "projectId": "repo-cli",
+      "tags": ["sqlite", "error"],
+      "content": "Error code E_WAL_CORRUPT_5099 means SQLite header checksum failed and memory.db must be restored from backup."
+    },
+    {
+      "key": "init-skip-download-flag",
+      "projectId": "repo-cli",
+      "tags": ["cli", "init"],
+      "content": "Pass --skip-download to tea-memory init to persist config.json without fetching local ONNX model artifacts."
+    },
+    {
+      "key": "google-api-key-header",
+      "projectId": "repo-cli",
+      "tags": ["security", "google"],
+      "content": "Google embedding and LLM requests must send credentials in the x-goog-api-key HTTP header, never in URL query parameters."
+    },
+    {
+      "key": "sleep-token-isolation",
+      "projectId": "repo-cli",
+      "tags": ["sleep", "concurrency"],
+      "content": "Per-run sleepToken isolates cancellation so a late context.AfterFunc callback from an earlier run never aborts a subsequent sleep cycle."
+    }
+  ],
+  "queries": [
+    {
+      "id": "en-sem-1",
+      "category": "en-semantic",
+      "query": "how do we prevent duplicate background daemons from running at the same time",
+      "projectId": "repo-cli",
+      "expected": ["flock-single-daemon"]
+    },
+    {
+      "id": "en-sem-2",
+      "category": "en-semantic",
+      "query": "how to avoid charging a customer twice when network requests retry",
+      "projectId": "repo-payments",
+      "expected": ["payments-retry-idempotency"]
+    },
+    {
+      "id": "en-sem-3",
+      "category": "en-semantic",
+      "query": "what protects against losing an entire group of memories during nightly LLM consolidation",
+      "projectId": "repo-cli",
+      "expected": ["layer3-zero-wipe-guard"]
+    },
+    {
+      "id": "en-sem-4",
+      "category": "en-semantic",
+      "query": "can a local model server on localhost run without setting an API token",
+      "projectId": "repo-cli",
+      "expected": ["ollama-keyless-loopback"]
+    },
+    {
+      "id": "en-sem-5",
+      "category": "en-semantic",
+      "query": "why did connecting to IPv6 loopback fail in the Node extension",
+      "projectId": "repo-cli",
+      "expected": ["ipv6-url-object-node"]
+    },
+    {
+      "id": "zh-sem-1",
+      "category": "zh-semantic",
+      "query": "怎么找回被夜间清理删掉的旧记忆",
+      "projectId": "repo-cli",
+      "expected": ["sleep-archive-restore-zh"]
+    },
+    {
+      "id": "zh-sem-2",
+      "category": "zh-semantic",
+      "query": "能不能偷偷读取其他工具里保存的登录密钥",
+      "projectId": "repo-cli",
+      "expected": ["reuse-tea-auth-optin-zh"]
+    },
+    {
+      "id": "zh-sem-3",
+      "category": "zh-semantic",
+      "query": "下载本地模型时怎么防止软链接攻击",
+      "projectId": "repo-cli",
+      "expected": ["refuse-symlinks-download-zh"]
+    },
+    {
+      "id": "zh-sem-4",
+      "category": "zh-semantic",
+      "query": "中英文和写代码场景应该选哪个离线嵌入模型",
+      "projectId": "repo-cli",
+      "expected": ["cjk-multilingual-model-zh"]
+    },
+    {
+      "id": "zh-sem-5",
+      "category": "zh-semantic",
+      "query": "敏感密钥和私钥在入库或发给大模型之前怎么处理",
+      "projectId": "repo-cli",
+      "expected": ["redact-before-truncate-zh"]
+    },
+    {
+      "id": "mix-1",
+      "category": "zh-en-mixed",
+      "query": "为什么禁止在 before_agent_start 里修改 systemPrompt",
+      "projectId": "repo-cli",
+      "expected": ["tea-ext-no-system-prompt-zh"]
+    },
+    {
+      "id": "mix-2",
+      "category": "zh-en-mixed",
+      "query": "config set 修改配置怎么防止把环境变量写进 config.json",
+      "projectId": "repo-cli",
+      "expected": ["config-loadfile-env-zh"]
+    },
+    {
+      "id": "mix-3",
+      "category": "zh-en-mixed",
+      "query": "MCP stdio 模式为什么不能往 stdout 打印日志",
+      "projectId": "repo-cli",
+      "expected": ["mcp-stdio-stdout-zh"]
+    },
+    {
+      "id": "mix-4",
+      "category": "zh-en-mixed",
+      "query": "回复用户和写 git commit message 分别用什么语言",
+      "projectId": "repo-cli",
+      "expected": ["user-comm-style-zh"]
+    },
+    {
+      "id": "mix-5",
+      "category": "zh-en-mixed",
+      "query": "没有经过确认可以直接 git push 吗",
+      "projectId": "repo-cli",
+      "expected": ["no-git-push-without-ask-zh"]
+    },
+    {
+      "id": "code-1",
+      "category": "code-ident",
+      "query": "WaitLockReleased",
+      "projectId": "repo-cli",
+      "expected": ["wait-lock-released"]
+    },
+    {
+      "id": "code-2",
+      "category": "code-ident",
+      "query": "model not downloaded error in internal memory",
+      "projectId": "repo-cli",
+      "expected": ["err-model-not-downloaded"]
+    },
+    {
+      "id": "code-3",
+      "category": "code-ident",
+      "query": "PRAGMA data_version embedCache",
+      "projectId": "repo-cli",
+      "expected": ["pragma-data-version"]
+    },
+    {
+      "id": "code-4",
+      "category": "code-ident",
+      "query": "TEA_MEMORY_REWRITE_ALWAYS",
+      "projectId": "repo-cli",
+      "expected": ["rewrite-breaker-env"]
+    },
+    {
+      "id": "code-5",
+      "category": "code-ident",
+      "query": "409 Conflict currentRunId 202 Accepted",
+      "projectId": "repo-cli",
+      "expected": ["async-202-conflict-409"]
+    },
+    {
+      "id": "code-6",
+      "category": "code-ident",
+      "query": "CGO_ENABLED=0 WriteTx",
+      "projectId": "repo-cli",
+      "expected": ["zero-cgo-sqlite"]
+    },
+    {
+      "id": "proj-1",
+      "category": "project-scope",
+      "query": "production deployment release process",
+      "projectId": "repo-payments",
+      "expected": ["payments-deploy-window"]
+    },
+    {
+      "id": "proj-2",
+      "category": "project-scope",
+      "query": "production deployment release process",
+      "projectId": "repo-cli",
+      "expected": ["cli-deploy-release"]
+    },
+    {
+      "id": "proj-3",
+      "category": "project-scope",
+      "query": "how should we run tests before shipping changes",
+      "projectId": "repo-cli",
+      "expected": ["cli-testing-race"]
+    },
+    {
+      "id": "proj-4",
+      "category": "project-scope",
+      "query": "how should we run tests before shipping changes",
+      "projectId": "repo-payments",
+      "expected": ["payments-testing-containers"]
+    },
+    {
+      "id": "code-7",
+      "category": "code-ident",
+      "query": "E_WAL_BUSY_5041",
+      "projectId": "repo-cli",
+      "expected": ["sqlite-busy-5041"]
+    },
+    {
+      "id": "code-8",
+      "category": "code-ident",
+      "query": "E_WAL_CORRUPT_5099",
+      "projectId": "repo-cli",
+      "expected": ["sqlite-corrupt-5099"]
+    },
+    {
+      "id": "code-9",
+      "category": "code-ident",
+      "query": "--skip-download",
+      "projectId": "repo-cli",
+      "expected": ["init-skip-download-flag"]
+    },
+    {
+      "id": "code-10",
+      "category": "code-ident",
+      "query": "x-goog-api-key",
+      "projectId": "repo-cli",
+      "expected": ["google-api-key-header"]
+    },
+    {
+      "id": "code-11",
+      "category": "code-ident",
+      "query": "lock released check",
+      "projectId": "repo-cli",
+      "expected": ["wait-lock-released"]
+    },
+    {
+      "id": "code-12",
+      "category": "code-ident",
+      "query": "sleep token after func",
+      "projectId": "repo-cli",
+      "expected": ["sleep-token-isolation"]
+    },
+    {
+      "id": "mix-6",
+      "category": "zh-en-mixed",
+      "query": "SQLite 报错 E_WAL_BUSY_5041 怎么排查",
+      "projectId": "repo-cli",
+      "expected": ["sqlite-busy-5041"]
+    },
+    {
+      "id": "mix-7",
+      "category": "zh-en-mixed",
+      "query": "Google 接口的 API key 应该放哪个请求头",
+      "projectId": "repo-cli",
+      "expected": ["google-api-key-header"]
+    },
+    {
+      "id": "mix-8",
+      "category": "zh-en-mixed",
+      "query": "怎么隔离单次 sleep 取消不误伤后面的运行",
+      "projectId": "repo-cli",
+      "expected": ["sleep-token-isolation"]
+    },
+    {
+      "id": "en-sem-6",
+      "category": "en-semantic",
+      "query": "how do I keep a slow remote endpoint from stalling turn-time query expansion",
+      "projectId": "repo-cli",
+      "expected": ["rewrite-breaker-env"]
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go race tests
+        run: go test -race -count=1 ./...
+
+      - name: Extension and npm package tests
+        run: node --test integrations/tea/tea-memory-ext.test.mjs npm/tea-memory/package.test.mjs
+
+      - name: Offline lexical retrieval eval
+        run: make eval
+
+      - name: Secret scan (gitleaks)
+        env:
+          GITLEAKS_VERSION: "8.24.2"
+        run: |
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --no-git
+
+      - name: Verify zero-CGO 4-platform builds and npm package staging
+        run: |
+          mkdir -p dist/bin
+          for target in darwin/arm64/darwin-arm64 darwin/amd64/darwin-x64 linux/amd64/linux-x64 linux/arm64/linux-arm64; do
+            IFS=/ read -r goos goarch id <<< "$target"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "-s -w -X main.version=0.0.0-ci" \
+              -o "dist/bin/tea-memory-${id}" ./cmd/tea-memory
+          done
+          ./dist/bin/tea-memory-linux-x64 version --json
+          node scripts/stage-npm-packages.mjs --version 0.0.0-ci --bin-dir dist/bin --out dist/npm
+          for dir in dist/npm/tea-memory-*; do
+            npm pack --dry-run "$dir"
+          done
+          npm pack --dry-run dist/npm/tea-memory

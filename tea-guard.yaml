@@ -1,0 +1,207 @@
+version: 1
+extends_defaults: true
+
+exclude:
+  # Upstream MIT-licensed quantized ONNX runtime adapted from yetone/alma (see REVIEW.md).
+  - "internal/embedrun/**"
+  # Rule self-verification fixtures live under governance.fixtures_dir.
+  - ".tea-guard/**"
+
+governance:
+  on_empty_rule: error
+  on_stale_ignore: error
+  on_stale_override: error
+  fixtures_dir: ".tea-guard/tests"
+
+baseline:
+  path: ".tea-guard/baseline.yaml"
+  fail_on_stale: true
+  require_reason: true
+  require_owner: true
+
+graph:
+  no_cycles:
+    - name: acyclic-packages
+      paths: ["internal/**", "cmd/**"]
+      granularity: dir
+
+  forbid_imports:
+    - name: leaf-packages-no-internal
+      from: ["internal/redact/**", "internal/config/**"]
+      to: ["internal/**"]
+      why: "Leaf packages (internal/redact, internal/config) must remain dependency-free inside the repo (CONTRACT.md)."
+      hint: "Keep shared helpers dependency-free or move higher-level wiring into callers."
+
+    - name: store-only-redact
+      from: ["internal/store/**"]
+      to:
+        - "internal/memory/**"
+        - "internal/embeddings/**"
+        - "internal/llm/**"
+        - "internal/daemon/**"
+        - "internal/localembed/**"
+        - "internal/mcp/**"
+        - "internal/config/**"
+        - "internal/embedrun/**"
+      why: "internal/store may import internal/redact only (CONTRACT.md)."
+      hint: "Keep persistence schemas and queries free of domain, HTTP, or provider dependencies."
+
+    - name: localembed-only-embedrun
+      from: ["internal/localembed/**"]
+      to:
+        - "internal/memory/**"
+        - "internal/embeddings/**"
+        - "internal/llm/**"
+        - "internal/daemon/**"
+        - "internal/mcp/**"
+        - "internal/store/**"
+        - "internal/config/**"
+        - "internal/redact/**"
+      why: "internal/localembed may import internal/embedrun only (CONTRACT.md)."
+      hint: "Pass configuration and directories as arguments instead of importing config or domain packages."
+
+    - name: embeddings-allowed-imports
+      from: ["internal/embeddings/**"]
+      to:
+        - "internal/memory/**"
+        - "internal/llm/**"
+        - "internal/daemon/**"
+        - "internal/mcp/**"
+        - "internal/store/**"
+        - "internal/embedrun/**"
+      why: "internal/embeddings may import internal/config, internal/localembed, and internal/redact only (CONTRACT.md)."
+      hint: "Keep embedding provider clients decoupled from SQLite storage and memory orchestration."
+
+    - name: llm-allowed-imports
+      from: ["internal/llm/**"]
+      to:
+        - "internal/memory/**"
+        - "internal/embeddings/**"
+        - "internal/daemon/**"
+        - "internal/localembed/**"
+        - "internal/mcp/**"
+        - "internal/store/**"
+        - "internal/embedrun/**"
+      why: "internal/llm may import internal/config and internal/redact only (CONTRACT.md)."
+      hint: "Keep LLM HTTP clients independent of storage and memory domain packages."
+
+    - name: memory-no-localembed-daemon-mcp
+      from: ["internal/memory/**"]
+      to:
+        - "internal/localembed/**"
+        - "internal/daemon/**"
+        - "internal/mcp/**"
+        - "internal/embedrun/**"
+      why: "internal/memory must not depend on localembed, embedrun, daemon, or mcp directly (CONTRACT.md)."
+      hint: "Use the Embedder interface and embeddings.ErrModelNotDownloaded instead."
+
+    - name: daemon-no-sqlite-or-mcp
+      from: ["internal/daemon/**"]
+      to:
+        - "internal/mcp/**"
+        - "internal/redact/**"
+        - "internal/embedrun/**"
+        - "modernc.org/sqlite"
+        - "database/sql"
+      why: "Daemon HTTP handlers must delegate persistence through memory.Service and never open SQLite directly (CONTRACT.md)."
+      hint: "Route data access through memory.Service methods instead of querying SQLite from internal/daemon."
+
+    - name: daemon-no-llm-prod
+      from: ["internal/daemon/**"]
+      except_from: ["internal/daemon/*_test.go"]
+      to: ["internal/llm/**"]
+      why: "Daemon production handlers must not call internal/llm directly (CONTRACT.md)."
+      hint: "Delegate LLM operations through memory.Service."
+
+    - name: mcp-only-memory-and-store
+      from: ["internal/mcp/**"]
+      except_from: ["internal/mcp/*_test.go"]
+      to:
+        - "internal/daemon/**"
+        - "internal/config/**"
+        - "internal/embeddings/**"
+        - "internal/llm/**"
+        - "internal/localembed/**"
+        - "internal/redact/**"
+        - "internal/embedrun/**"
+        - "modernc.org/sqlite"
+        - "database/sql"
+      why: "internal/mcp must remain decoupled from daemon, config, provider clients, and SQLite (CONTRACT.md)."
+      hint: "Depend only on the mcp.Backend interface, internal/memory DTOs, and internal/store DTOs."
+
+    - name: no-cgo-sqlite-driver
+      from: ["**/*.go"]
+      to: ["github.com/mattn/go-sqlite3"]
+      why: "tea-memory guarantees a zero-CGO single binary using modernc.org/sqlite (CONTRACT.md)."
+      hint: "Use internal/store (modernc.org/sqlite) instead of CGO SQLite drivers."
+
+primitives:
+  - name: sqlite-open-gate
+    entry: "internal/store/**"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "\\bsql\\.Open\\s*\\("
+    message: "Direct sql.Open bypasses store.Open"
+    why: "All SQLite handles must go through store.Open to enforce WAL, busy_timeout, foreign_keys, and 0600 permissions (CONTRACT.md)."
+    hint: "Open databases via store.Open from internal/store."
+
+pattern:
+  rules:
+    - id: daemon-no-store-open
+      paths: ["internal/daemon/**/*.go"]
+      exclude: ["**/*_test.go"]
+      regex: "\\bstore\\.Open\\s*\\("
+      mask_comments_and_strings: true
+      message: "Daemon handlers must not call store.Open directly"
+      why: "internal/daemon may import internal/store only for DTO types and sentinel errors; HTTP handlers must delegate persistence through memory.Service (CONTRACT.md)."
+      hint: "Use memory.Service methods instead of opening SQLite in internal/daemon."
+
+    - id: no-before-agent-start-hook
+      paths:
+        - "integrations/tea/**/*.ts"
+        - "integrations/tea/**/*.js"
+        - "integrations/tea/**/*.mjs"
+        - "npm/tea-memory/**/*.mjs"
+      exclude:
+        - "integrations/tea/**/*.test.*"
+        - "npm/tea-memory/**/*.test.*"
+      regex: "\\.on\\s*\\(\\s*[\"'`]before_agent_start[\"'`]"
+      message: "Do not hook before_agent_start in the @futuretea/tea extension"
+      why: "Mutating systemPrompt in before_agent_start breaks prompt-cache prefixes and violates CONTRACT.md."
+      hint: "Inject recalls via pi.on(\"context\") as a non-persisted display:false trailing message."
+
+    - id: no-shell-true-in-tea-ext
+      paths:
+        - "integrations/tea/**/*.ts"
+        - "integrations/tea/**/*.js"
+        - "integrations/tea/**/*.mjs"
+        - "npm/tea-memory/**/*.mjs"
+      exclude:
+        - "integrations/tea/**/*.test.*"
+        - "npm/tea-memory/**/*.test.*"
+      regex: "\\bshell\\s*:\\s*true\\b"
+      mask_comments_and_strings: true
+      message: "shell: true is forbidden in integrations/tea and npm/tea-memory"
+      why: "Enabling a shell when spawning tea-memory opens command-injection risk (CONTRACT.md)."
+      hint: "Use execFile or spawnSync with an explicit argument array and default shell: false."
+
+docs:
+  paths:
+    - "README.md"
+    - "AGENTS.md"
+    - "CONTRACT.md"
+    - "CONTRIBUTING.md"
+    - "REVIEW.md"
+    - "SECURITY.md"
+    - "THIRD_PARTY_NOTICES.md"
+    - "docs/**/*.md"
+    - "integrations/**/*.md"
+    - "internal/**/*.md"
+    - "npm/**/*.md"
+
+size:
+  enabled: true
+  exclude_tests: true
+  max_file_lines: 600
+  max_func_lines: 80
+  max_cyclomatic: 15

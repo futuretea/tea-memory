@@ -1,0 +1,1 @@
+rule: graph/forbid/daemon-no-sqlite-or-mcp
