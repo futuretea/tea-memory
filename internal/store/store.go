@@ -192,12 +192,26 @@ func (d *DB) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_memory_archive_user_id ON memory_archive(user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_memory_sleep_runs_started_at ON memory_sleep_runs(started_at DESC)`,
 	}
-	for _, stmt := range stmts {
+	for _, stmt := range append(stmts, embeddingRevisionTriggers()...) {
 		if _, err := d.sql.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate sqlite: %w", err)
 		}
 	}
 	return nil
+}
+
+// Track vector writes from every connection, including older clients. The
+// revision commits or rolls back with the rows; access updates never touch it.
+func embeddingRevisionTriggers() []string {
+	var triggers []string
+	for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
+		triggers = append(triggers, fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS embedding_revision_%[1]s
+			AFTER %[1]s ON memory_embeddings BEGIN
+				INSERT INTO memory_metadata(key, value) VALUES ('embedding_revision', 1)
+				ON CONFLICT(key) DO UPDATE SET value = value + 1;
+			END`, op))
+	}
+	return triggers
 }
 
 // GenerateID generates a time-prefixed random base-36 identifier.

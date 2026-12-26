@@ -120,6 +120,84 @@ func TestGetMemoriesByIDsKeepsRowsIndependent(t *testing.T) {
 	}
 }
 
+func TestEmbeddingRevisionTracksVectorWrites(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for i, stmt := range []string{
+		`INSERT INTO memory_embeddings VALUES ('row', 1, x'0000803f', 'same')`,
+		`UPDATE memory_embeddings SET embedding = x'00000040' WHERE memory_id = 'row'`,
+		`DELETE FROM memory_embeddings WHERE memory_id = 'row'`,
+	} {
+		if err := db.WriteTx(ctx, func(tx *Tx) error {
+			_, err := tx.ExecContext(ctx, stmt)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var revision int
+		if err := db.SQL().QueryRowContext(ctx, `SELECT value FROM memory_metadata WHERE key = 'embedding_revision'`).Scan(&revision); err != nil {
+			t.Fatal(err)
+		}
+		if revision != i+1 {
+			t.Fatalf("after %s: revision = %d, want %d", stmt, revision, i+1)
+		}
+	}
+}
+
+func TestReplaceAllEmbeddingsPreservesConcurrentChanges(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	create := func(content string) string {
+		t.Helper()
+		m, err := db.CreateMemory(ctx, CreateInput{Content: content}, []float32{1, 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.ID
+	}
+	keep, drop := create("same"), create("clear")
+	edited, changed := create("new"), create("new too")
+	added := create("added later")
+	expected := map[string]string{keep: "same", drop: "clear", edited: "old", changed: "old too", "deleted": "gone"}
+	vecs := map[string][]float32{keep: {0, 1}, edited: {0, 1}, "deleted": {0, 1}}
+	if err := db.ReplaceAllEmbeddings(ctx, vecs, expected, "new-model"); err != nil {
+		t.Fatal(err)
+	}
+	var orphan bool
+	if err := db.SQL().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_embeddings WHERE memory_id = 'deleted')`).Scan(&orphan); err != nil || orphan {
+		t.Fatalf("orphan vector after rebuild: exists=%t, err=%v", orphan, err)
+	}
+	rows, err := db.ListEmbeddingsForNamespace(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string][]float32)
+	for _, r := range rows {
+		got[r.MemoryID] = r.Vec
+	}
+	want := map[string][]float32{keep: {0, 1}, edited: {1, 0}, changed: {1, 0}, added: {1, 0}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("vectors after rebuild = %v, want %v", got, want)
+	}
+}
+
+func TestDecodeVectorIntoRejectsInvalidLengths(t *testing.T) {
+	for _, size := range []int{0, 4, 7, 9, 12} {
+		dst := []float32{1, 2}
+		if DecodeVectorInto(dst, make([]byte, size)) || dst[0] != 1 || dst[1] != 2 {
+			t.Fatalf("unexpected decode of %d bytes: %v", size, dst)
+		}
+	}
+}
+
 func TestVectorEncodeDecodeRoundtrip(t *testing.T) {
 	in := []float32{0.125, -0.5, 1.0, 0.0}
 	out, ok := DecodeVector(EncodeVector(in))

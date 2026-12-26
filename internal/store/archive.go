@@ -226,34 +226,26 @@ func (d *DB) AddVectorIfUnchanged(ctx context.Context, id, expectedContent strin
 // created after rebuild started retain their own embeddings.
 func (d *DB) ReplaceAllEmbeddings(ctx context.Context, vecs map[string][]float32, expectedContent map[string]string, modelName string) error {
 	return d.WriteTx(ctx, func(tx *Tx) error {
+		// Compile the content check, upsert and revision triggers once per rebuild.
+		upsert, err := tx.conn.PrepareContext(ctx, `
+			INSERT INTO memory_embeddings (memory_id, dims, embedding, updated_at)
+			SELECT id, ?, ?, ? FROM memories WHERE id = ? AND content = ?
+			ON CONFLICT(memory_id) DO UPDATE SET dims=excluded.dims, embedding=excluded.embedding, updated_at=excluded.updated_at`)
+		if err != nil {
+			return err
+		}
+		defer upsert.Close()
 		now := NowISO()
-		// Remove stale vectors belonging to the rebuild snapshot before inserting new ones.
 		for id, expected := range expectedContent {
-			var cur string
-			err := tx.QueryRowContext(ctx, `SELECT content FROM memories WHERE id = ?`, id).Scan(&cur)
-			if errors.Is(err, sql.ErrNoRows) {
-				_, _ = tx.ExecContext(ctx, `DELETE FROM memory_embeddings WHERE memory_id = ?`, id)
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if cur != expected {
-				// Memory was edited concurrently; leave its up-to-date vector state intact.
-				continue
-			}
 			v := vecs[id]
 			if len(v) == 0 {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM memory_embeddings WHERE memory_id = ?`, id); err != nil {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM memory_embeddings
+					WHERE memory_id = ? AND EXISTS (SELECT 1 FROM memories WHERE id = ? AND content = ?)`, id, id, expected); err != nil {
 					return err
 				}
 				continue
 			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO memory_embeddings (memory_id, dims, embedding, updated_at) VALUES (?, ?, ?, ?)
-				ON CONFLICT(memory_id) DO UPDATE SET dims=excluded.dims, embedding=excluded.embedding, updated_at=excluded.updated_at`,
-				id, len(v), EncodeVector(v), now,
-			); err != nil {
+			if _, err := upsert.ExecContext(ctx, len(v), EncodeVector(v), now, id, expected); err != nil {
 				return err
 			}
 		}

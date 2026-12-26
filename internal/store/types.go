@@ -137,10 +137,18 @@ func DecodeVector(b []byte) ([]float32, bool) {
 		return nil, false
 	}
 	out := make([]float32, len(b)/4)
-	for i := range out {
-		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	return out, DecodeVectorInto(out, b)
+}
+
+// DecodeVectorInto decodes one packed vector into an exact-size destination.
+func DecodeVectorInto(dst []float32, b []byte) bool {
+	if len(dst) == 0 || len(b) != len(dst)*4 {
+		return false
 	}
-	return out, true
+	for i := range dst {
+		dst[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	return true
 }
 
 func marshalMeta(m MemoryMetadata) (string, error) {

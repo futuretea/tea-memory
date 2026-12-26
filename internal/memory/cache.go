@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -38,23 +37,20 @@ func (e *errDimMismatch) Error() string {
 // coherency; on single-connection DBs (e.g. :memory:) it borrows and releases
 // the sole connection immediately to avoid pool starvation.
 type embedCache struct {
-	writeGen atomic.Uint64
-	mu       sync.Mutex
-	conn     *sql.Conn
-	snap     *embedSnapshot
+	writeGen    atomic.Uint64
+	mu          sync.Mutex
+	conn        *sql.Conn
+	dataVersion int64 // Only comparable on the same dedicated connection.
+	snap        *embedSnapshot
 }
 
 type embedSnapshot struct {
-	dataVersion int64
-	writeGen    uint64
-	count       int64
-	maxUpdated  string
-	minDims     int
-	maxDims     int
-	dim         int
-	mixedDims   bool
-	ids         []string
-	vecs        []float32 // flat: len == len(ids)*dim
+	embedWatermark
+	writeGen  uint64
+	dim       int
+	mixedDims bool
+	ids       []string
+	vecs      []float32 // flat: len == len(ids)*dim
 }
 
 func (c *embedCache) invalidate() {
@@ -72,6 +68,7 @@ func (c *embedCache) resetConnLocked() {
 	if c.conn != nil {
 		_ = c.conn.Close()
 		c.conn = nil
+		c.snap = nil
 	}
 }
 
@@ -80,38 +77,20 @@ func (c *embedCache) search(ctx context.Context, db *sql.DB, query []float32, th
 }
 
 type embedWatermark struct {
-	dataVersion int64
-	count       int64
-	maxUpdated  string
-	minDims     int
-	maxDims     int
+	revision   int64
+	count      int64
+	maxUpdated string
+	minDims    int
+	maxDims    int
 }
 
-func (w embedWatermark) matches(snap *embedSnapshot, writeGen uint64) bool {
-	return snap != nil &&
-		snap.dataVersion == w.dataVersion &&
-		snap.writeGen == writeGen &&
-		snap.count == w.count &&
-		snap.maxUpdated == w.maxUpdated &&
-		snap.minDims == w.minDims &&
-		snap.maxDims == w.maxDims
-}
-
-type queryRower interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-func readEmbedWatermark(ctx context.Context, q queryRower) (embedWatermark, error) {
+func readEmbedWatermark(ctx context.Context, tx *sql.Tx) (embedWatermark, error) {
 	var wm embedWatermark
-	if err := q.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&wm.dataVersion); err != nil {
-		return embedWatermark{}, err
-	}
-	if err := q.QueryRowContext(ctx, `
-		SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(MIN(dims), 0), COALESCE(MAX(dims), 0)
-		FROM memory_embeddings`).Scan(&wm.count, &wm.maxUpdated, &wm.minDims, &wm.maxDims); err != nil {
-		return embedWatermark{}, err
-	}
-	return wm, nil
+	err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE((SELECT value FROM memory_metadata WHERE key = 'embedding_revision'), '0'),
+		       COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(MIN(dims), 0), COALESCE(MAX(dims), 0)
+		FROM memory_embeddings`).Scan(&wm.revision, &wm.count, &wm.maxUpdated, &wm.minDims, &wm.maxDims)
+	return wm, err
 }
 
 func (c *embedCache) searchHybrid(ctx context.Context, db *sql.DB, query []float32, lexHits []scoredID, lexWeight, threshold float64, limit int) ([]scoredID, error) {
@@ -162,9 +141,10 @@ func buildLexScoreMap(lexHits []scoredID, lexWeight float64) map[string]float64 
 func scoreSnapshotHybrid(snap *embedSnapshot, query []float32, lexHits []scoredID, lexWeight, threshold float64, limit int) []scoredID {
 	lexScores := buildLexScoreMap(lexHits, lexWeight)
 	dim := snap.dim
+	queryNormSq := sumSquares(query)
 	hits := topHits{limit: limit, hits: make([]scoredID, 0, min(limit, len(snap.ids)))}
 	for i, id := range snap.ids {
-		s := cosine(snap.vecs[i*dim:(i+1)*dim], query)
+		s := cosineWithQueryNormSq(snap.vecs[i*dim:(i+1)*dim], query, queryNormSq)
 		if math.IsNaN(s) {
 			continue
 		}
@@ -231,6 +211,7 @@ func (c *embedCache) acquireConnLocked(ctx context.Context, db *sql.DB) (*sql.Co
 			return nil, false, err
 		}
 		c.conn = conn
+		c.snap = nil
 	}
 	return c.conn, false, nil
 }
@@ -243,135 +224,116 @@ func (c *embedCache) load(ctx context.Context, db *sql.DB, queryDim int) (*embed
 	if err != nil {
 		return nil, err
 	}
+	gen := c.writeGen.Load()
+	var version int64
 	if singleConn {
 		defer conn.Close()
-	}
-	dropIfPersistent := func() {
-		if !singleConn {
+	} else {
+		// Only other connections write this database. Sample before the read
+		// transaction: a racing commit may cause a recheck, never a missed write.
+		if err := conn.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&version); err != nil {
 			c.resetConnLocked()
+			return nil, err
+		}
+		if c.snap != nil && c.snap.writeGen == gen && c.dataVersion == version {
+			return c.snap, nil
 		}
 	}
-
-	gen := c.writeGen.Load()
-	wm, err := readEmbedWatermark(ctx, conn)
+	snap, err := c.loadSnapshotTxLocked(ctx, conn, gen, queryDim)
 	if err != nil {
-		dropIfPersistent()
+		c.resetConnLocked()
 		return nil, err
 	}
-	if wm.count == 0 {
-		c.snap = nil
-		return &embedSnapshot{dataVersion: wm.dataVersion, writeGen: gen, count: 0, dim: queryDim}, nil
-	}
-	if wm.matches(c.snap, gen) {
-		return c.snap, nil
-	}
-	return c.loadSnapshotTxLocked(ctx, conn, gen, queryDim, dropIfPersistent)
+	c.snap, c.dataVersion = snap, version
+	return snap, nil
 }
 
-func (c *embedCache) loadSnapshotTxLocked(ctx context.Context, conn *sql.Conn, gen uint64, queryDim int, dropIfPersistent func()) (*embedSnapshot, error) {
-	// Read inside one snapshot transaction so watermark and rows belong to the same DB state.
+func (c *embedCache) loadSnapshotTxLocked(ctx context.Context, conn *sql.Conn, gen uint64, queryDim int) (snap *embedSnapshot, err error) {
+	// Read the watermark and any replacement vectors from the same snapshot.
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
-		dropIfPersistent()
 		return nil, err
 	}
-	failed := true
 	defer func() {
-		// End the transaction while conn is still open so the underlying driver
-		// connection is never returned to *sql.DB's pool with an open transaction.
-		var txErr error
-		if failed {
-			txErr = tx.Rollback()
-		} else {
-			txErr = tx.Commit()
+		if err != nil || snap == nil {
+			_ = tx.Rollback()
+			return
 		}
-		if txErr != nil && !errors.Is(txErr, sql.ErrTxDone) {
-			failed = true
-		}
-		if failed {
-			dropIfPersistent()
-		}
+		err = tx.Commit()
 	}()
-
 	wm, err := readEmbedWatermark(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
+	if c.snap != nil && c.snap.writeGen == gen && c.snap.embedWatermark == wm {
+		return c.snap, nil
+	}
 	if wm.count == 0 {
-		c.snap = nil
-		failed = false
-		return &embedSnapshot{dataVersion: wm.dataVersion, writeGen: gen, count: 0, dim: queryDim}, nil
+		return &embedSnapshot{embedWatermark: wm, writeGen: gen, dim: queryDim}, nil
 	}
-	snap, err := scanEmbedSnapshot(ctx, tx, wm, gen)
-	if err != nil {
-		return nil, err
-	}
-	c.snap = snap
-	failed = false
-	return snap, nil
+	return scanEmbedSnapshot(ctx, tx, wm, gen)
 }
 
-func scanEmbedSnapshot(ctx context.Context, tx *sql.Tx, wm embedWatermark, writeGen uint64) (*embedSnapshot, error) {
+func scanEmbedSnapshot(ctx context.Context, tx *sql.Tx, wm embedWatermark, gen uint64) (*embedSnapshot, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT memory_id, dims, embedding FROM memory_embeddings ORDER BY rowid`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	ids := make([]string, 0, int(wm.count))
-	var vecs []float32
-	storedDim := 0
-	mixed := wm.minDims != wm.maxDims
+	snap := &embedSnapshot{
+		embedWatermark: wm,
+		writeGen:       gen,
+		dim:            wm.minDims,
+		mixedDims:      wm.minDims != wm.maxDims || wm.minDims <= 0,
+		ids:            make([]string, 0, wm.count),
+	}
+	var id string
+	var dim int
+	var blob sql.RawBytes
 	for rows.Next() {
-		var id string
-		var d int
-		var blob []byte
-		if err := rows.Scan(&id, &d, &blob); err != nil {
+		if err := rows.Scan(&id, &dim, &blob); err != nil {
 			return nil, err
 		}
-		v, ok := store.DecodeVector(blob)
-		if !ok || len(v) == 0 {
-			mixed = true
+		if snap.mixedDims {
 			continue
 		}
-		if storedDim == 0 {
-			storedDim = len(v)
-			vecs = make([]float32, 0, int(wm.count)*storedDim)
+		// Size the buffer only after checking the stored dimension against a row.
+		if snap.vecs == nil && len(blob)/4 == snap.dim && len(blob)%4 == 0 {
+			snap.vecs = make([]float32, int(wm.count)*snap.dim)
 		}
-		if len(v) != storedDim || len(v) != d {
-			mixed = true
+		// RawBytes expires on the next row. Retain only the decoded floats.
+		start := len(snap.ids) * snap.dim
+		if dim != snap.dim || snap.vecs == nil || !store.DecodeVectorInto(snap.vecs[start:start+snap.dim], blob) {
+			snap.mixedDims = true
 			continue
 		}
-		ids = append(ids, id)
-		vecs = append(vecs, v...)
+		snap.ids = append(snap.ids, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return &embedSnapshot{
-		dataVersion: wm.dataVersion,
-		writeGen:    writeGen,
-		count:       wm.count,
-		maxUpdated:  wm.maxUpdated,
-		minDims:     wm.minDims,
-		maxDims:     wm.maxDims,
-		dim:         storedDim,
-		mixedDims:   mixed,
-		ids:         ids,
-		vecs:        vecs,
-	}, nil
+	if snap.mixedDims {
+		snap.ids, snap.vecs = nil, nil
+	}
+	return snap, nil
 }
 
 func cosine(a, b []float32) float64 {
 	if len(a) != len(b) || len(a) == 0 {
 		return math.NaN()
 	}
-	var dot, na, nb float64
+	return cosineWithQueryNormSq(a, b, sumSquares(b))
+}
+
+func cosineWithQueryNormSq(a, b []float32, nb float64) float64 {
+	// Float32 products are exact in float64. Explicit rounding lets the CPU
+	// issue multiplies independently of the running sums without reordering them.
+	var dot, na float64
 	for i := range a {
 		x, y := float64(a[i]), float64(b[i])
-		dot += x * y
-		na += x * x
-		nb += y * y
+		dot += float64(x * y)
+		na += float64(x * x)
 	}
 	if na == 0 || nb == 0 {
 		return math.NaN()

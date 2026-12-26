@@ -28,7 +28,7 @@ A single locked daemon per data directory (`daemon.lock` via Unix `flock`) amort
 
 - `memories`: primary facts, structured JSON metadata (`source`, `tags`, `importance`, `durability`, `expiresAt`, `accessCount`, `originAnchors`), and scope columns (`thread_id`, `message_id`, `user_id`, `agent_id`, `project_id`).
 - `memory_embeddings`: `memory_id`, `dims`, little-endian IEEE-754 `float32` BLOB, and `updated_at`. Storing vectors in a separate standard BLOB table avoids native SQLite extensions and ensures text rows persist even when no embedder works.
-- `memory_metadata`: key-value store tracking metadata such as `embedding_model`.
+- `memory_metadata`: key-value store tracking `embedding_model` and `embedding_revision`. On open, SQLite triggers are installed for inserts, updates and deletes on `memory_embeddings`. They advance the revision in the same transaction, including for writes from other processes. Existing databases start at revision zero without rewriting vectors.
 - `memory_archive`: soft-deleted rows created by sleep consolidation with `archived_reason`, `archived_by` (run ID), and optional `merged_into` survivor ID for lossless recovery.
 - `memory_sleep_runs`: audit log of manual and scheduled consolidation runs, archived counts per layer, token usage, and failure details.
 
@@ -42,7 +42,7 @@ Every mutating write runs inside `WriteTx` (`BEGIN IMMEDIATE`), serializing conc
 
 ### Coherent Flat Cache (`internal/memory/cache.go`)
 
-Cosine search scans a contiguous flat `[]float32` snapshot (`len == count * dim`) in memory instead of decoding BLOBs on every query. Before scanning, `embedCache` validates `(writeGen, PRAGMA data_version, COUNT(*), MAX(updated_at), MIN(dims), MAX(dims))` on a dedicated read connection (or a borrowed connection for single-connection `:memory:` stores) so writes from other processes trigger an immediate snapshot reload inside a `BeginTx` read transaction.
+Cosine search scans a flat `[]float32` snapshot and computes the query squared norm once. A dedicated read connection checks `PRAGMA data_version` and the local write generation before each scan. A database change (including a hit counter update) prompts a check of the vector revision, count, latest update and dimension range. Single-connection stores check these directly on a borrowed connection. If the vector watermark and local generation still match, the snapshot is reused. Otherwise the same read transaction decodes the BLOBs directly into a new snapshot, which is published after commit.
 
 ## Retrieval, Fallback & Query Rewriting
 
