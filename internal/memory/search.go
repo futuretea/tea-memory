@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -191,17 +192,17 @@ func buildExcludeSet(ids []string) map[string]struct{} {
 	return out
 }
 
-func collectCandidateIDs(hits []scoredID, excludeSet map[string]struct{}) ([]string, map[string]float64) {
-	scores := make(map[string]float64, len(hits))
+func collectCandidateIDs(hits []scoredID, excludeSet map[string]struct{}) ([]string, map[string]int) {
+	positions := make(map[string]int, len(hits))
 	ids := make([]string, 0, len(hits))
-	for _, h := range hits {
+	for i, h := range hits {
 		if _, excluded := excludeSet[h.id]; excluded {
 			continue
 		}
 		ids = append(ids, h.id)
-		scores[h.id] = h.score
+		positions[h.id] = i
 	}
-	return ids, scores
+	return ids, positions
 }
 
 func (s *Service) shouldRewrite(req SearchRequest) bool {
@@ -245,7 +246,7 @@ func (s *Service) searchByWords(ctx context.Context, q string, req SearchRequest
 
 func (s *Service) lexicalHits(ctx context.Context, q string) []scoredID {
 	words := textWords(q)
-	if len(words) == 0 {
+	if len(words.terms) == 0 {
 		return nil
 	}
 	rows, err := s.allWordRows(ctx)
@@ -256,7 +257,7 @@ func (s *Service) lexicalHits(ctx context.Context, q string) []scoredID {
 }
 
 func (s *Service) allWordRows(ctx context.Context) ([]store.WordRow, error) {
-	rows, err := s.DB.SQL().QueryContext(ctx, `SELECT id, content FROM memories ORDER BY created_at DESC`)
+	rows, err := s.DB.SQL().QueryContext(ctx, `SELECT id, content FROM memories ORDER BY created_at DESC, rowid ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +277,7 @@ func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req Searc
 	if len(hits) == 0 {
 		return []store.ScoredMemory{}, nil
 	}
-	ids, scores := collectCandidateIDs(hits, buildExcludeSet(req.ExcludeIDs))
+	ids, positions := collectCandidateIDs(hits, buildExcludeSet(req.ExcludeIDs))
 	if len(ids) == 0 {
 		return []store.ScoredMemory{}, nil
 	}
@@ -285,8 +286,9 @@ func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req Searc
 		return nil, err
 	}
 	type rankedItem struct {
-		sm   store.ScoredMemory
-		rank float64
+		sm       store.ScoredMemory
+		rank     float64
+		position int
 	}
 	scoped := hasProjectScope(req.ProjectID, req.ProjectAliases)
 	items := make([]rankedItem, 0, len(mems))
@@ -294,7 +296,8 @@ func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req Searc
 		if !matchesFilter(m, req) {
 			continue
 		}
-		score := scores[m.ID]
+		position := positions[m.ID]
+		score := hits[position].score
 		rank := score
 		var same *bool
 		if scoped && m.ProjectID != "" {
@@ -307,19 +310,14 @@ func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req Searc
 			}
 		}
 		items = append(items, rankedItem{
-			sm:   store.ScoredMemory{Memory: m, Score: min(score, 1.0), ProjectSame: same},
-			rank: rank,
+			sm:       store.ScoredMemory{Memory: m, Score: min(score, 1.0), ProjectSame: same},
+			rank:     rank,
+			position: position,
 		})
 	}
-	slices.SortStableFunc(items, func(a, b rankedItem) int {
-		switch {
-		case b.rank > a.rank:
-			return 1
-		case b.rank < a.rank:
-			return -1
-		default:
-			return 0
-		}
+	// SQLite's IN query does not preserve candidate order. Restore it for ties.
+	slices.SortFunc(items, func(a, b rankedItem) int {
+		return cmp.Or(cmp.Compare(b.rank, a.rank), cmp.Compare(a.position, b.position))
 	})
 	if len(items) > limit {
 		items = items[:limit]

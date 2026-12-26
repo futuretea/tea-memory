@@ -11,7 +11,7 @@ import (
 )
 
 func TestTextWordsMixedScripts(t *testing.T) {
-	got := textWords("用户 HTTPServer2Go数据库の設定 Go logs é École ３")
+	got := textWords("用户 HTTPServer2Go数据库の設定 Go logs é École ３").terms
 	want := map[string]float64{
 		"httpserver2go": 1, "http": 0.7, "server": 0.7, "2": 0.7, "go": 1,
 		"数": 0.3, "据": 0.3, "库": 0.3, "設": 0.3, "定": 0.3,

@@ -83,6 +83,13 @@ func TestRetrievalEvalLexicalBaseline(t *testing.T) {
 		}
 		idToKey[res.Memory.ID] = m.Key
 	}
+	// Give the corpus a single timestamp so ties follow fixture order, not seed speed.
+	if err := db.WriteTx(ctx, func(tx *store.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE memories SET created_at = '2026-01-01T00:00:00.000Z'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	overall := evalBucket{}
 	byCat := map[string]*evalBucket{}

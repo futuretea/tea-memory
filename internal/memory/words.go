@@ -157,21 +157,34 @@ func scanWords(text string, emit func(string, float64)) {
 	flush(len(text))
 }
 
-func textWords(text string) map[string]float64 {
+type wordQuery struct {
+	terms    map[string]float64
+	question bool
+}
+
+func textWords(text string) wordQuery {
 	out := map[string]float64{}
 	scanWords(text, func(word string, weight float64) {
 		out[word] = max(out[word], weight)
 	})
-	return out
+	return wordQuery{terms: out, question: isProseQuestion(text)}
 }
 
-// Only query terms affect the score. Record each matching row once per term,
-// even if the term occurs both as a whole word and as an identifier part.
-func matchingRows(q map[string]float64, rows []store.WordRow) map[string][]int {
+// Collect postings for just the query and its alternatives in one scan.
+func matchingRows(q wordQuery, related map[string]wordFamily, rows []store.WordRow) map[string][]int {
+	terms := q.terms
+	if len(related) > 0 {
+		terms = maps.Clone(terms)
+		for _, group := range related {
+			for _, word := range group.terms {
+				terms[word] = 1
+			}
+		}
+	}
 	matches := make(map[string][]int)
 	for i, row := range rows {
 		scanWords(row.Content, func(word string, _ float64) {
-			if _, ok := q[word]; !ok {
+			if _, ok := terms[word]; !ok {
 				return
 			}
 			ids := matches[word]
@@ -183,29 +196,50 @@ func matchingRows(q map[string]float64, rows []store.WordRow) map[string][]int {
 	return matches
 }
 
+type wordScore struct {
+	sum, correction, shared float64
+	discount, bonus         float64
+	lastTerm                int
+}
+
+// Only literal matches count toward the existing overlap and IDF thresholds.
+// Related evidence cannot outweigh the literal evidence or add more than one word.
+func (s wordScore) score(least, total, denominator float64) float64 {
+	if s.shared < least || s.sum/total < wordsThreshold {
+		return 0
+	}
+	literal := min(s.sum-s.discount, denominator)
+	// Partial credit can close at most half the gap to a full literal hit.
+	bonus := min(literal, s.bonus, 1, (denominator-literal)/2)
+	return (literal + bonus) / denominator
+}
+
 // rankByWords scores rows against query using IDF-weighted lexical overlap.
-func rankByWords(q map[string]float64, rows []store.WordRow) []scoredID {
-	if len(q) == 0 || len(rows) == 0 {
+func rankByWords(q wordQuery, rows []store.WordRow) []scoredID {
+	if len(q.terms) == 0 || len(rows) == 0 {
 		return nil
 	}
-	matches := matchingRows(q, rows)
+	related := relatedWords(q.terms)
+	matches := matchingRows(q, related, rows)
 	if len(matches) == 0 {
 		return nil
 	}
-	scores := make([]struct{ sum, correction, shared float64 }, len(rows))
+	scores := make([]wordScore, len(rows))
 	n := float64(len(rows))
 	logN := math.Log(1 + n)
-	least, total := 0.0, 0.0
+	least, total, framing := 0.0, 0.0, 0.0
 	// Sum in a fixed order so map iteration cannot break ties via rounding.
-	for _, word := range slices.Sorted(maps.Keys(q)) {
-		base := q[word]
+	for index, word := range slices.Sorted(maps.Keys(q.terms)) {
+		base := q.terms[word]
 		ids := matches[word]
 		weight := base
 		if len(ids) > 0 {
 			weight = base * math.Log(1+n/float64(len(ids))) / logN
 		}
+		discount := q.framingDiscount(word, weight)
 		least += base
 		total += weight
+		framing += discount
 		for _, i := range ids {
 			// Kahan summation keeps repeated fractional weights from breaking ties.
 			s := &scores[i]
@@ -214,14 +248,18 @@ func rankByWords(q map[string]float64, rows []store.WordRow) []scoredID {
 			s.correction = (next - s.sum) - y
 			s.sum = next
 			s.shared += base
+			s.discount += discount
+			s.lastTerm = index + 1
 		}
+		related[word].credit(scores, matches, index+1, weight)
 	}
 	least = min(least, wordsShared)
+	denominator := min(total-framing, wordsEnough)
 	total = min(total, wordsEnough)
 
 	var hits []scoredID
 	for i, s := range scores {
-		if score := min(s.sum/total, 1); s.shared >= least && score >= wordsThreshold {
+		if score := s.score(least, total, denominator); score > 0 {
 			hits = append(hits, scoredID{id: rows[i].ID, score: score})
 		}
 	}
