@@ -97,6 +97,7 @@ func TestNoProviderDisabled(t *testing.T) {
 func TestEmbedProviderCredentialIsolationAndKeylessLoopback(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("TEA_HOME", "")
 	t.Setenv("OPENAI_API_KEY", "env-openai-secret")
 	t.Setenv("GOOGLE_API_KEY", "env-google-secret")
 
