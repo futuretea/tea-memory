@@ -40,7 +40,9 @@ Every mutating write runs inside `WriteTx` (`BEGIN IMMEDIATE`), serializing conc
 
 `internal/embedrun` runs `transformers.js`-compatible quantized int8 ONNX transformer models (`all-MiniLM-L6-v2`, `multilingual-e5-small`, `paraphrase-multilingual-MiniLM-L12-v2`) in pure Go with amd64/arm64 assembly kernels. `localembed.Runner` keeps at most 2 models resident in memory, evicts models idle for 3 minutes, caches the 64 most recent SHA-256 text vectors per model, and guards model downloads against path traversal, symlinks, and network stalls.
 
-### Coherent Flat Cache (`internal/memory/cache.go`)
+### Retrieval Caches (`internal/memory/cache.go`, `word_index.go`)
+
+Lexical search reads IDs and text in stable order on each query. The first query scans directly; the next query over identical rows attempts to build an in-memory inverted index. Other queries scan while the index builds. If the build is cancelled, searches keep scanning until the corpus changes. A ready index skips document tokenization, even across access-count updates. A change to the text, IDs or row order starts a new scan. The cache targets 32 MiB per service (an estimate, not a heap limit); oversized corpora or indexes use the direct scan. Both paths share the same scoring and filtering.
 
 Cosine search scans a flat `[]float32` snapshot and computes the query squared norm once. A dedicated read connection checks `PRAGMA data_version` and the local write generation before each scan. A database change (including a hit counter update) prompts a check of the vector revision, count, latest update and dimension range. Single-connection stores check these directly on a borrowed connection. If the vector watermark and local generation still match, the snapshot is reused. Otherwise the same read transaction decodes the BLOBs directly into a new snapshot, which is published after commit.
 

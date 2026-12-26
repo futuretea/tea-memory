@@ -29,6 +29,7 @@ type Service struct {
 	RewriteBudget time.Duration
 
 	cache         embedCache
+	words         wordCache
 	filler        vectorFiller
 	jobMu         sync.Mutex // serializes rebuild vs sleep/preview start transitions (always acquired before rebuild.mu / sleep.mu)
 	rebuild       rebuildState
@@ -101,7 +102,7 @@ func (s *Service) isClosed() bool {
 }
 
 // Close cancels tracked background tasks (FillVectors, RebuildEmbeddings),
-// waits for them to exit, and releases the dedicated cache connection.
+// waits for them to exit, and releases the caches and dedicated connection.
 func (s *Service) Close() {
 	if s == nil {
 		return
@@ -117,6 +118,9 @@ func (s *Service) Close() {
 		}
 		s.bgWG.Wait()
 		s.cache.close()
+		s.words.mu.Lock()
+		s.words.rows, s.words.postings = nil, nil
+		s.words.mu.Unlock()
 	})
 }
 

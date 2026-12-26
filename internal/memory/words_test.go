@@ -114,7 +114,9 @@ func BenchmarkSearch(b *testing.B) {
 					b.Fatalf("unexpected search result for %s: %v", q.ID, err)
 				}
 			}
-			search(corpus.Queries[0]) // Warm the vector snapshot.
+			// Warm both the vector snapshot and the lazily built word index.
+			search(corpus.Queries[0])
+			search(corpus.Queries[1])
 			i := 0
 			b.ReportAllocs()
 			for b.Loop() {

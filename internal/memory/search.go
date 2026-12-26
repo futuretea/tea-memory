@@ -59,7 +59,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 
 	p, noEmbedder, warn := s.resolveSearchEmbedder()
 	if p == nil {
-		return s.searchByWords(ctx, q, req, limit, noEmbedder, warn)
+		return s.searchByWords(ctx, q, req, limit, noEmbedder, warn, wordLookup)
 	}
 	memCnt, vecCnt, err := s.vectorCoverage(ctx)
 	if err != nil {
@@ -70,7 +70,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	// always report a clear fallback warning (even when memory_embeddings is empty).
 	qVec, rewritten, noEmbedder, warn := s.embedSearchQuery(ctx, p, q, vecCnt, req)
 	if qVec == nil {
-		return s.searchByWords(ctx, q, req, limit, noEmbedder, warn)
+		return s.searchByWords(ctx, q, req, limit, noEmbedder, warn, wordLookup)
 	}
 	if memCnt == 0 {
 		return &SearchResult{Results: []store.ScoredMemory{}, OriginalQuery: q, ByWords: false}, nil
@@ -80,7 +80,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		s.triggerFillVectors()
 	}
 	if vecCnt == 0 {
-		return s.searchByWords(ctx, q, req, limit, false, "vectors are being backfilled in the background")
+		return s.searchByWords(ctx, q, req, limit, false, "vectors are being backfilled in the background", wordLookup)
 	}
 
 	lexHits := s.lexicalHits(ctx, q, memCnt)
@@ -131,7 +131,7 @@ func (s *Service) searchWithVectors(ctx context.Context, q, rewritten string, qV
 		var mismatch *errDimMismatch
 		if errors.As(err, &mismatch) {
 			// A write may have changed the text along with the vector dimensions.
-			return s.searchByWords(ctx, q, req, limit, false, mismatch.Error())
+			return s.searchByWords(ctx, q, req, limit, false, mismatch.Error(), wordRecheck)
 		}
 		return nil, err
 	}
@@ -226,16 +226,15 @@ func (s *Service) vectorCoverage(ctx context.Context) (memories, vectors int, er
 	return memories, vectors, nil
 }
 
-func (s *Service) searchByWords(ctx context.Context, q string, req SearchRequest, limit int, noEmbedder bool, warn string) (*SearchResult, error) {
+func (s *Service) searchByWords(ctx context.Context, q string, req SearchRequest, limit int, noEmbedder bool, warn string, pass wordPass) (*SearchResult, error) {
 	count, err := s.DB.CountMemories(ctx, store.ListFilter{})
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.readWordRows(ctx, count)
+	hits, err := s.rankedWords(ctx, textWords(q), count, pass)
 	if err != nil {
 		return nil, err
 	}
-	hits := rankByWords(textWords(q), rows)
 	results, err := s.hydrateAndRank(ctx, hits, req, limit, buildExcludeSet(req.ExcludeIDs))
 	if err != nil {
 		return nil, err
@@ -254,11 +253,11 @@ func (s *Service) lexicalHits(ctx context.Context, q string, count int) []scored
 	if len(words.terms) == 0 {
 		return nil
 	}
-	rows, err := s.readWordRows(ctx, count)
-	if err != nil || len(rows) == 0 {
+	hits, err := s.rankedWords(ctx, words, count, wordLookup)
+	if err != nil {
 		return nil
 	}
-	return rankByWords(words, rows)
+	return hits
 }
 
 // The count is only a capacity hint. Release the connection before tokenizing

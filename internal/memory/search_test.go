@@ -93,6 +93,27 @@ func TestHybridRescuePreservesLexicalOrder(t *testing.T) {
 	}
 }
 
+func TestDimensionMismatchDoesNotBuildOnFirstSearch(t *testing.T) {
+	ctx := t.Context()
+	db := openTestDB(t)
+	svc := NewService(db, nil, nil)
+	defer svc.Close()
+	if _, err := db.CreateMemory(ctx, store.CreateInput{Content: "quartz"}, []float32{1, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	req := SearchRequest{Query: "quartz"}
+	for i := range 2 {
+		hits := svc.lexicalHits(ctx, req.Query, 1)
+		sr, err := svc.searchWithVectors(ctx, req.Query, "", []float32{1, 0}, hits, req, 0, 5)
+		if err != nil || !sr.ByWords || len(sr.Results) != 1 {
+			t.Fatalf("lexical fallback: %+v, err=%v", sr, err)
+		}
+		if (svc.words.postings != nil) != (i > 0) {
+			t.Fatalf("unexpected index state on search %d", i)
+		}
+	}
+}
+
 func TestDimensionMismatchRefreshesLexicalHits(t *testing.T) {
 	ctx := t.Context()
 	db := openTestDB(t)
@@ -103,6 +124,8 @@ func TestDimensionMismatchRefreshesLexicalHits(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := SearchRequest{Query: "quartz"}
+	// Exercise the mismatch path with an already indexed corpus.
+	svc.lexicalHits(ctx, req.Query, 1)
 	hits := svc.lexicalHits(ctx, req.Query, 1)
 	if len(hits) != 1 || hits[0].id != m.ID {
 		t.Fatalf("expected original lexical match, got %v", hits)

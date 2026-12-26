@@ -188,15 +188,7 @@ func textWords(text string) wordQuery {
 // Only allocate score slots for rows containing a query term or an alternative.
 // Keep the original row indices in scan order and count each term once per row.
 func matchingRows(q wordQuery, related map[string]wordFamily, rows []store.WordRow) ([]int, map[string][]int) {
-	postings := make(map[string][]int, len(q.terms))
-	for word := range q.terms {
-		postings[word] = nil
-	}
-	for _, group := range related {
-		for _, word := range group.terms {
-			postings[word] = nil
-		}
-	}
+	postings := queryPostings(q, related)
 	var matched []int
 	for index, row := range rows {
 		i := len(matched)
@@ -212,6 +204,19 @@ func matchingRows(q wordQuery, related map[string]wordFamily, rows []store.WordR
 		})
 	}
 	return matched, postings
+}
+
+func queryPostings(q wordQuery, related map[string]wordFamily) map[string][]int {
+	postings := make(map[string][]int, len(q.terms))
+	for word := range q.terms {
+		postings[word] = nil
+	}
+	for _, group := range related {
+		for _, word := range group.terms {
+			postings[word] = nil
+		}
+	}
+	return postings
 }
 
 type wordScore struct {
@@ -239,6 +244,10 @@ func rankByWords(q wordQuery, rows []store.WordRow) []scoredID {
 	}
 	related := relatedWords(q.terms)
 	matched, postings := matchingRows(q, related, rows)
+	return scoreWords(q, rows, related, matched, postings)
+}
+
+func scoreWords(q wordQuery, rows []store.WordRow, related map[string]wordFamily, matched []int, postings map[string][]int) []scoredID {
 	if len(matched) == 0 {
 		return nil
 	}
