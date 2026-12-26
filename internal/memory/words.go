@@ -1,7 +1,6 @@
 package memory
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"log"
@@ -59,35 +58,51 @@ func isCJK(r rune) bool {
 // scanIdentifier emits the whole word and splits camelCase, acronyms and
 // letter/digit boundaries (e.g. HTTPServer2 -> HTTP, Server, 2).
 func scanIdentifier(run string, emit func(string, float64)) {
-	emitNonCJKToken(run, 1, emit)
+	lower := strings.ToLower(run)
+	emitNonCJKToken(lower, 1, emit)
 	start := 0
+	ascii := true
+	emitPart := func(end int) {
+		// Lowercasing non-ASCII text can change byte offsets.
+		if ascii {
+			emitNonCJKToken(lower[start:end], identPartWeight, emit)
+		} else {
+			emitNonCJKToken(strings.ToLower(run[start:end]), identPartWeight, emit)
+		}
+		start = end
+	}
 	var prev rune
 	for i, cur := range run {
-		boundary := false
-		switch {
-		case unicode.IsLower(prev) && unicode.IsUpper(cur):
-			boundary = true
-		case unicode.IsUpper(prev) && unicode.IsUpper(cur):
-			next, _ := utf8.DecodeRuneInString(run[i+utf8.RuneLen(cur):])
-			boundary = unicode.IsLower(next)
-		case unicode.IsLetter(prev) && unicode.IsDigit(cur):
-			boundary = true
-		case unicode.IsDigit(prev) && unicode.IsLetter(cur):
-			boundary = true
+		if identifierBoundary(prev, cur, run[i:]) {
+			emitPart(i)
 		}
-		if boundary {
-			emitNonCJKToken(run[start:i], identPartWeight, emit)
-			start = i
+		if cur >= utf8.RuneSelf {
+			ascii = false
 		}
 		prev = cur
 	}
 	if start > 0 {
-		emitNonCJKToken(run[start:], identPartWeight, emit)
+		emitPart(len(run))
 	}
 }
 
-func emitNonCJKToken(raw string, weight float64, emit func(string, float64)) {
-	w := strings.ToLower(raw)
+func identifierBoundary(prev, cur rune, tail string) bool {
+	switch {
+	case cur >= 'a' && cur <= 'z':
+		return unicode.IsDigit(prev)
+	case unicode.IsLower(prev) && unicode.IsUpper(cur):
+		return true
+	case unicode.IsUpper(prev) && unicode.IsUpper(cur):
+		next, _ := utf8.DecodeRuneInString(tail[utf8.RuneLen(cur):])
+		return unicode.IsLower(next)
+	case unicode.IsDigit(cur):
+		return unicode.IsLetter(prev)
+	default:
+		return unicode.IsDigit(prev) && unicode.IsLetter(cur)
+	}
+}
+
+func emitNonCJKToken(w string, weight float64, emit func(string, float64)) {
 	first, size := utf8.DecodeRuneInString(w)
 	if (size == len(w) && !unicode.IsDigit(first)) || stopWords[w] {
 		return
@@ -142,7 +157,7 @@ func scanWords(text string, emit func(string, float64)) {
 	}
 	for i, r := range text {
 		nextCJK := isCJK(r)
-		if !nextCJK && !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) {
+		if !nextCJK && !unicode.IsLetter(r) && !unicode.IsDigit(r) && (r < utf8.RuneSelf || !unicode.IsMark(r)) {
 			flush(i)
 			continue
 		}
@@ -170,30 +185,33 @@ func textWords(text string) wordQuery {
 	return wordQuery{terms: out, question: isProseQuestion(text)}
 }
 
-// Collect postings for just the query and its alternatives in one scan.
-func matchingRows(q wordQuery, related map[string]wordFamily, rows []store.WordRow) map[string][]int {
-	terms := q.terms
-	if len(related) > 0 {
-		terms = maps.Clone(terms)
-		for _, group := range related {
-			for _, word := range group.terms {
-				terms[word] = 1
-			}
+// Only allocate score slots for rows containing a query term or an alternative.
+// Keep the original row indices in scan order and count each term once per row.
+func matchingRows(q wordQuery, related map[string]wordFamily, rows []store.WordRow) ([]int, map[string][]int) {
+	postings := make(map[string][]int, len(q.terms))
+	for word := range q.terms {
+		postings[word] = nil
+	}
+	for _, group := range related {
+		for _, word := range group.terms {
+			postings[word] = nil
 		}
 	}
-	matches := make(map[string][]int)
-	for i, row := range rows {
+	var matched []int
+	for index, row := range rows {
+		i := len(matched)
 		scanWords(row.Content, func(word string, _ float64) {
-			if _, ok := terms[word]; !ok {
+			indices, ok := postings[word]
+			if !ok || len(indices) > 0 && indices[len(indices)-1] == i {
 				return
 			}
-			ids := matches[word]
-			if len(ids) == 0 || ids[len(ids)-1] != i {
-				matches[word] = append(ids, i)
+			if len(matched) == i {
+				matched = append(matched, index)
 			}
+			postings[word] = append(indices, i)
 		})
 	}
-	return matches
+	return matched, postings
 }
 
 type wordScore struct {
@@ -220,18 +238,18 @@ func rankByWords(q wordQuery, rows []store.WordRow) []scoredID {
 		return nil
 	}
 	related := relatedWords(q.terms)
-	matches := matchingRows(q, related, rows)
-	if len(matches) == 0 {
+	matched, postings := matchingRows(q, related, rows)
+	if len(matched) == 0 {
 		return nil
 	}
-	scores := make([]wordScore, len(rows))
+	scores := make([]wordScore, len(matched))
 	n := float64(len(rows))
 	logN := math.Log(1 + n)
 	least, total, framing := 0.0, 0.0, 0.0
 	// Sum in a fixed order so map iteration cannot break ties via rounding.
 	for index, word := range slices.Sorted(maps.Keys(q.terms)) {
 		base := q.terms[word]
-		ids := matches[word]
+		ids := postings[word]
 		weight := base
 		if len(ids) > 0 {
 			weight = base * math.Log(1+n/float64(len(ids))) / logN
@@ -251,23 +269,19 @@ func rankByWords(q wordQuery, rows []store.WordRow) []scoredID {
 			s.discount += discount
 			s.lastTerm = index + 1
 		}
-		related[word].credit(scores, matches, index+1, weight)
+		related[word].credit(scores, postings, index+1, weight)
 	}
 	least = min(least, wordsShared)
 	denominator := min(total-framing, wordsEnough)
 	total = min(total, wordsEnough)
 
-	var hits []scoredID
+	hits := topHits{limit: wordsLook}
 	for i, s := range scores {
 		if score := s.score(least, total, denominator); score > 0 {
-			hits = append(hits, scoredID{id: rows[i].ID, score: score})
+			hits.add(rows[matched[i]].ID, score)
 		}
 	}
-	slices.SortStableFunc(hits, func(a, b scoredID) int { return cmp.Compare(b.score, a.score) })
-	if len(hits) > wordsLook {
-		hits = hits[:wordsLook]
-	}
-	return hits
+	return hits.trim()
 }
 
 type vectorFiller struct {

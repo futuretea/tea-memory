@@ -83,7 +83,8 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		return s.searchByWords(ctx, q, req, limit, false, "vectors are being backfilled in the background")
 	}
 
-	return s.searchWithVectors(ctx, q, rewritten, qVec, req, threshold, limit)
+	lexHits := s.lexicalHits(ctx, q, memCnt)
+	return s.searchWithVectors(ctx, q, rewritten, qVec, lexHits, req, threshold, limit)
 }
 
 func (s *Service) resolveSearchEmbedder() (*embeddings.Provider, bool, string) {
@@ -119,22 +120,22 @@ func (s *Service) embedSearchQuery(ctx context.Context, p *embeddings.Provider, 
 	return nil, "", false, err.Error()
 }
 
-func (s *Service) searchWithVectors(ctx context.Context, q, rewritten string, qVec []float32, req SearchRequest, threshold float64, limit int) (*SearchResult, error) {
-	excludeCnt := len(buildExcludeSet(req.ExcludeIDs))
+func (s *Service) searchWithVectors(ctx context.Context, q, rewritten string, qVec []float32, lexHits []scoredID, req SearchRequest, threshold float64, limit int) (*SearchResult, error) {
+	excluded := buildExcludeSet(req.ExcludeIDs)
 	fetch := limit
 	if hasSearchFilters(req) {
-		fetch = max(limit*4, 40) + min(excludeCnt, 500)
+		fetch = max(limit*4, 40) + min(len(excluded), 500)
 	}
-	lexHits := s.lexicalHits(ctx, q)
 	hits, err := s.cache.searchHybrid(ctx, s.DB.SQL(), qVec, lexHits, hybridLexWeight, threshold, fetch)
 	if err != nil {
 		var mismatch *errDimMismatch
 		if errors.As(err, &mismatch) {
+			// A write may have changed the text along with the vector dimensions.
 			return s.searchByWords(ctx, q, req, limit, false, mismatch.Error())
 		}
 		return nil, err
 	}
-	results, err := s.hydrateAndRank(ctx, hits, req, limit)
+	results, err := s.hydrateAndRank(ctx, hits, req, limit, excluded)
 	if err != nil {
 		return nil, err
 	}
@@ -226,12 +227,16 @@ func (s *Service) vectorCoverage(ctx context.Context) (memories, vectors int, er
 }
 
 func (s *Service) searchByWords(ctx context.Context, q string, req SearchRequest, limit int, noEmbedder bool, warn string) (*SearchResult, error) {
-	rows, err := s.allWordRows(ctx)
+	count, err := s.DB.CountMemories(ctx, store.ListFilter{})
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.readWordRows(ctx, count)
 	if err != nil {
 		return nil, err
 	}
 	hits := rankByWords(textWords(q), rows)
-	results, err := s.hydrateAndRank(ctx, hits, req, limit)
+	results, err := s.hydrateAndRank(ctx, hits, req, limit, buildExcludeSet(req.ExcludeIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -244,27 +249,29 @@ func (s *Service) searchByWords(ctx context.Context, q string, req SearchRequest
 	}, nil
 }
 
-func (s *Service) lexicalHits(ctx context.Context, q string) []scoredID {
+func (s *Service) lexicalHits(ctx context.Context, q string, count int) []scoredID {
 	words := textWords(q)
 	if len(words.terms) == 0 {
 		return nil
 	}
-	rows, err := s.allWordRows(ctx)
+	rows, err := s.readWordRows(ctx, count)
 	if err != nil || len(rows) == 0 {
 		return nil
 	}
 	return rankByWords(words, rows)
 }
 
-func (s *Service) allWordRows(ctx context.Context) ([]store.WordRow, error) {
+// The count is only a capacity hint. Release the connection before tokenizing
+// so concurrent searches can rank independently even on a single connection.
+func (s *Service) readWordRows(ctx context.Context, count int) ([]store.WordRow, error) {
 	rows, err := s.DB.SQL().QueryContext(ctx, `SELECT id, content FROM memories ORDER BY created_at DESC, rowid ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []store.WordRow
+	out := make([]store.WordRow, 0, count)
+	var r store.WordRow
 	for rows.Next() {
-		var r store.WordRow
 		if err := rows.Scan(&r.ID, &r.Content); err != nil {
 			return nil, err
 		}
@@ -273,11 +280,11 @@ func (s *Service) allWordRows(ctx context.Context) ([]store.WordRow, error) {
 	return out, rows.Err()
 }
 
-func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req SearchRequest, limit int) ([]store.ScoredMemory, error) {
+func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req SearchRequest, limit int, excluded map[string]struct{}) ([]store.ScoredMemory, error) {
 	if len(hits) == 0 {
 		return []store.ScoredMemory{}, nil
 	}
-	ids, positions := collectCandidateIDs(hits, buildExcludeSet(req.ExcludeIDs))
+	ids, positions := collectCandidateIDs(hits, excluded)
 	if len(ids) == 0 {
 		return []store.ScoredMemory{}, nil
 	}
@@ -286,50 +293,45 @@ func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req Searc
 		return nil, err
 	}
 	type rankedItem struct {
-		sm       store.ScoredMemory
-		rank     float64
-		position int
+		index, position int
+		rank            float64
+		same            bool
 	}
 	scoped := hasProjectScope(req.ProjectID, req.ProjectAliases)
 	items := make([]rankedItem, 0, len(mems))
-	for _, m := range mems {
-		if !matchesFilter(m, req) {
+	for i := range mems {
+		m := &mems[i]
+		if !matchesFilter(*m, req) {
 			continue
 		}
 		position := positions[m.ID]
-		score := hits[position].score
-		rank := score
-		var same *bool
+		item := rankedItem{index: i, position: position, rank: hits[position].score}
 		if scoped && m.ProjectID != "" {
-			isSame := matchesProject(m.ProjectID, req.ProjectID, req.ProjectAliases)
-			same = &isSame
-			if isSame {
-				rank += sameProjectBoost
+			item.same = matchesProject(m.ProjectID, req.ProjectID, req.ProjectAliases)
+			if item.same {
+				item.rank += sameProjectBoost
 			} else {
-				rank -= otherProjectPenalty
+				item.rank -= otherProjectPenalty
 			}
 		}
-		items = append(items, rankedItem{
-			sm:       store.ScoredMemory{Memory: m, Score: min(score, 1.0), ProjectSame: same},
-			rank:     rank,
-			position: position,
-		})
+		items = append(items, item)
 	}
 	// SQLite's IN query does not preserve candidate order. Restore it for ties.
 	slices.SortFunc(items, func(a, b rankedItem) int {
 		return cmp.Or(cmp.Compare(b.rank, a.rank), cmp.Compare(a.position, b.position))
 	})
-	if len(items) > limit {
-		items = items[:limit]
-	}
+	items = items[:min(len(items), limit)]
 	out := make([]store.ScoredMemory, len(items))
-	hitIDs := make([]string, len(items))
 	for i, it := range items {
-		out[i] = it.sm
-		hitIDs[i] = it.sm.ID
+		m := mems[it.index]
+		out[i] = store.ScoredMemory{Memory: m, Score: min(hits[it.position].score, 1)}
+		if scoped && m.ProjectID != "" {
+			out[i].ProjectSame = new(it.same)
+		}
+		ids[i] = m.ID
 	}
 	if req.RecordAccess == nil || *req.RecordAccess {
-		_ = s.DB.BumpAccessCounts(ctx, hitIDs)
+		_ = s.DB.BumpAccessCounts(ctx, ids[:len(items)])
 	}
 	return out, nil
 }

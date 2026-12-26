@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -83,6 +84,39 @@ func TestStoreCRUDRedactionAndArchiveRestore(t *testing.T) {
 	}
 	if st.Total != 1 || st.WithVectors != 1 || st.ArchiveTotal != 0 {
 		t.Fatalf("unexpected stats: %+v", st)
+	}
+}
+
+func TestGetMemoriesByIDsKeepsRowsIndependent(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var ids []string
+	want := map[string]Memory{}
+	for _, in := range []CreateInput{
+		{Content: "scoped", ThreadID: "thread", MessageID: "message", AgentID: "agent", UserID: "user", ProjectID: "project",
+			Metadata: MemoryMetadata{Tags: []string{"one"}, Extra: map[string]any{"key": "value"}}},
+		{Content: "global"},
+		{Content: "other", Metadata: MemoryMetadata{Tags: []string{"two"}}},
+	} {
+		m, err := db.CreateMemory(t.Context(), in, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, m.ID)
+		want[m.ID] = *m
+	}
+	got, err := db.GetMemoriesByIDs(t.Context(), append(ids, "missing", ids[0]))
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("batch read returned %d rows, err=%v", len(got), err)
+	}
+	for _, m := range got {
+		if !reflect.DeepEqual(m, want[m.ID]) {
+			t.Fatalf("got %+v, want %+v", m, want[m.ID])
+		}
+		delete(want, m.ID)
 	}
 }
 

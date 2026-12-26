@@ -189,7 +189,7 @@ func (s *Service) runRebuild(p *embeddings.Provider, jobCtx context.Context, job
 }
 
 func (s *Service) executeRebuild(p *embeddings.Provider, jobCtx context.Context, job *rebuildJob) error {
-	rows, err := s.allWordRows(jobCtx)
+	rows, err := s.readWordRows(jobCtx, 0)
 	if err != nil {
 		return err
 	}

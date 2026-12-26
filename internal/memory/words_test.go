@@ -23,6 +23,14 @@ func TestTextWordsMixedScripts(t *testing.T) {
 	}
 }
 
+func TestTextWordsIdentifierWithChangingByteOffsets(t *testing.T) {
+	got := textWords("İndexHTTP2Go").terms
+	want := map[string]float64{"indexhttp2go": 1, "index": 0.7, "http": 0.7, "2": 0.7, "go": 0.7}
+	if !maps.Equal(got, want) {
+		t.Fatalf("tokens = %v, want %v", got, want)
+	}
+}
+
 func TestRankByWordsCountsEachTermOncePerRow(t *testing.T) {
 	rows := []store.WordRow{
 		{ID: "first", Content: "lock LOCK WaitLockReleased"},

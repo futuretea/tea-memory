@@ -1,6 +1,10 @@
 package memory
 
 import (
+	"cmp"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/futuretea/tea-memory/internal/embeddings"
@@ -53,5 +57,70 @@ func TestSearchPreservesCandidateOrderOnTies(t *testing.T) {
 				t.Fatalf("tied results = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTopHitsMatchesStableSort(t *testing.T) {
+	// Repeatedly raise the cutoff, then tie it across batches.
+	var all []scoredID
+	for i := range 3*wordsLook + 7 {
+		all = append(all, scoredID{id: strconv.Itoa(i), score: float64(i / 4 % 211)})
+	}
+	want := slices.Clone(all)
+	slices.SortStableFunc(want, func(a, b scoredID) int { return cmp.Compare(b.score, a.score) })
+	for _, limit := range []int{1, 5, wordsLook, len(all), len(all) + 1} {
+		hits := topHits{limit: limit}
+		for _, h := range all {
+			hits.add(h.id, h.score)
+		}
+		if got := hits.trim(); !slices.Equal(got, want[:min(limit, len(want))]) {
+			t.Errorf("limit %d: top hits differ from stable full ranking", limit)
+		}
+	}
+}
+
+func TestHybridRescuePreservesLexicalOrder(t *testing.T) {
+	snap := &embedSnapshot{
+		dim: 2, ids: []string{"zero", "negative", "unrelated"},
+		vecs: []float32{0, 0, -1, 0, 0, 1},
+	}
+	lex := []scoredID{{"pending", 1}, {"zero", 1}, {"negative", 1}, {"weak", 0.5}}
+	// A valid vector wins ties before lexical-only hits, even with negative cosine.
+	got := scoreSnapshotHybrid(snap, []float32{1, 0}, lex, hybridLexWeight, hybridLexWeight, 5)
+	want := []scoredID{{"negative", hybridLexWeight}, {"pending", hybridLexWeight}, {"zero", hybridLexWeight}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("hybrid hits = %v, want %v", got, want)
+	}
+}
+
+func TestDimensionMismatchRefreshesLexicalHits(t *testing.T) {
+	ctx := t.Context()
+	db := openTestDB(t)
+	svc := NewService(db, nil, nil)
+	defer svc.Close()
+	m, err := db.CreateMemory(ctx, store.CreateInput{Content: "quartz"}, []float32{1, 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := SearchRequest{Query: "quartz"}
+	hits := svc.lexicalHits(ctx, req.Query, 1)
+	if len(hits) != 1 || hits[0].id != m.ID {
+		t.Fatalf("expected original lexical match, got %v", hits)
+	}
+	// Simulate a write between lexical ranking and the vector snapshot read.
+	content := "banana"
+	if _, err := db.UpdateMemory(ctx, m.ID, store.UpdateInput{Content: &content}, []float32{1, 0, 0}, false); err != nil {
+		t.Fatal(err)
+	}
+	sr, err := svc.searchWithVectors(ctx, req.Query, "", []float32{1, 0}, hits, req, 0, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sr.ByWords || !strings.Contains(sr.Warning, "dimension mismatch") || len(sr.Results) != 0 {
+		t.Fatalf("expected fresh lexical fallback, got %+v", sr)
+	}
+	got, err := db.GetMemory(ctx, m.ID)
+	if err != nil || got.Metadata.AccessCount != 0 {
+		t.Fatalf("stale match recorded as accessed: %+v, err=%v", got, err)
 	}
 }

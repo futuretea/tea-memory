@@ -102,20 +102,18 @@ func (d *DB) GetMemoriesByIDs(ctx context.Context, ids []string) ([]Memory, erro
 	if len(ids) == 0 {
 		return []Memory{}, nil
 	}
-	marks := make([]string, len(ids))
 	args := make([]any, len(ids))
 	for i, id := range ids {
-		marks[i] = "?"
 		args[i] = id
 	}
 	rows, err := d.sql.QueryContext(ctx, `
 		SELECT id, content, metadata, thread_id, message_id, user_id, agent_id, project_id, created_at, updated_at
-		FROM memories WHERE id IN (`+strings.Join(marks, ",")+`)`, args...)
+		FROM memories WHERE id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanMemories(rows)
+	return scanMemories(rows, len(ids))
 }
 
 func filterWhere(f ListFilter) (string, []any) {
@@ -162,7 +160,7 @@ func (d *DB) ListMemories(ctx context.Context, f ListFilter) ([]Memory, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanMemories(rows)
+	return scanMemories(rows, 0)
 }
 
 // CountMemories returns total memories matching f.
@@ -361,40 +359,4 @@ func mergeMetadata(base, patch MemoryMetadata) MemoryMetadata {
 		}
 	}
 	return DefaultMetadata(base)
-}
-
-type rowScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanMemory(s rowScanner) (*Memory, error) {
-	var m Memory
-	var metaRaw string
-	var threadID, messageID, userID, agentID, projectID sql.NullString
-	if err := s.Scan(
-		&m.ID, &m.Content, &metaRaw,
-		&threadID, &messageID, &userID, &agentID, &projectID,
-		&m.CreatedAt, &m.UpdatedAt,
-	); err != nil {
-		return nil, err
-	}
-	m.Metadata = unmarshalMeta(metaRaw)
-	m.ThreadID = threadID.String
-	m.MessageID = messageID.String
-	m.UserID = userID.String
-	m.AgentID = agentID.String
-	m.ProjectID = projectID.String
-	return &m, nil
-}
-
-func scanMemories(rows *sql.Rows) ([]Memory, error) {
-	out := []Memory{}
-	for rows.Next() {
-		m, err := scanMemory(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *m)
-	}
-	return out, rows.Err()
 }

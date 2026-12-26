@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -127,13 +128,7 @@ func (c *embedCache) searchHybrid(ctx context.Context, db *sql.DB, query []float
 	if snap == nil || len(snap.ids) == 0 {
 		return []scoredID{}, nil
 	}
-	lexScores := buildLexScoreMap(lexHits, lexWeight)
-	hits := scoreSnapshotHybrid(snap, query, lexHits, lexScores, lexWeight, threshold, limit)
-	sortScoredIDsDesc(hits)
-	if len(hits) > limit {
-		hits = hits[:limit]
-	}
-	return hits, nil
+	return scoreSnapshotHybrid(snap, query, lexHits, lexWeight, threshold, limit), nil
 }
 
 func validateSnapshotForQuery(snap *embedSnapshot, queryDim int) error {
@@ -164,61 +159,61 @@ func buildLexScoreMap(lexHits []scoredID, lexWeight float64) map[string]float64 
 	return lexScores
 }
 
-func scoreSnapshotHybrid(snap *embedSnapshot, query []float32, lexHits []scoredID, lexScores map[string]float64, lexWeight, threshold float64, limit int) []scoredID {
+func scoreSnapshotHybrid(snap *embedSnapshot, query []float32, lexHits []scoredID, lexWeight, threshold float64, limit int) []scoredID {
+	lexScores := buildLexScoreMap(lexHits, lexWeight)
 	dim := snap.dim
-	hits := make([]scoredID, 0, min(limit, len(snap.ids)))
-	var seen map[string]struct{}
-	if lexScores != nil {
-		seen = make(map[string]struct{}, len(snap.ids))
-	}
+	hits := topHits{limit: limit, hits: make([]scoredID, 0, min(limit, len(snap.ids)))}
 	for i, id := range snap.ids {
 		s := cosine(snap.vecs[i*dim:(i+1)*dim], query)
 		if math.IsNaN(s) {
 			continue
 		}
-		if seen != nil {
-			seen[id] = struct{}{}
-			if lex := lexScores[id]; lex > 0 {
-				if s < 0 {
-					s = 0
-				}
-				s += lexWeight * lex
+		if lex, ok := lexScores[id]; ok {
+			// Consume the match even if the blended score misses the cutoff.
+			delete(lexScores, id)
+			if lex > 0 {
+				s = max(s, 0) + lexWeight*lex
 			}
 		}
 		if s >= threshold {
-			hits = append(hits, scoredID{id: id, score: s})
+			hits.add(id, s)
 		}
 	}
-	// Rescue unvectorized memories (pending background backfill) in deterministic lexical rank order.
-	if seen != nil {
-		hits = appendUnvectorizedLexHits(hits, seen, lexHits, lexWeight, threshold)
+	// Rescue in lexical order, including rows whose vector was unusable.
+	if len(lexScores) > 0 {
+		for _, h := range lexHits {
+			score := lexWeight * h.score
+			if _, ok := lexScores[h.id]; ok && score >= threshold {
+				hits.add(h.id, score)
+			}
+		}
 	}
-	return hits
+	return hits.trim()
 }
 
-func appendUnvectorizedLexHits(hits []scoredID, seen map[string]struct{}, lexHits []scoredID, lexWeight, threshold float64) []scoredID {
-	for _, h := range lexHits {
-		if _, ok := seen[h.id]; ok {
-			continue
-		}
-		if s := lexWeight * h.score; s >= threshold {
-			hits = append(hits, scoredID{id: h.id, score: s})
-		}
-	}
-	return hits
+// topHits keeps a sorted prefix of the best limit hits after each trim.
+// Pending hits can only raise the cutoff. Ties keep their original order.
+type topHits struct {
+	limit int
+	hits  []scoredID
 }
 
-func sortScoredIDsDesc(hits []scoredID) {
-	slices.SortStableFunc(hits, func(a, b scoredID) int {
-		switch {
-		case b.score > a.score:
-			return 1
-		case b.score < a.score:
-			return -1
-		default:
-			return 0
-		}
-	})
+func (t *topHits) add(id string, score float64) {
+	if len(t.hits) >= t.limit && score <= t.hits[t.limit-1].score {
+		return
+	}
+	t.hits = append(t.hits, scoredID{id: id, score: score})
+	if len(t.hits) == t.limit || len(t.hits) == 2*t.limit {
+		t.trim()
+	}
+}
+
+func (t *topHits) trim() []scoredID {
+	slices.SortStableFunc(t.hits, func(a, b scoredID) int { return cmp.Compare(b.score, a.score) })
+	if len(t.hits) > t.limit {
+		t.hits = t.hits[:t.limit]
+	}
+	return t.hits
 }
 
 func (c *embedCache) acquireConnLocked(ctx context.Context, db *sql.DB) (*sql.Conn, bool, error) {
