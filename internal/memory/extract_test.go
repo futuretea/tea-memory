@@ -2,6 +2,9 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -108,6 +111,201 @@ func TestRewriteBudgetAnd30MinCircuitBreaker(t *testing.T) {
 	}
 	if sr.RewrittenQuery != "User's name is" || sr.OriginalQuery != "我叫什么" {
 		t.Fatalf("expected rewritten query after rest recovery, got %+v", sr)
+	}
+}
+
+func TestRewriteModelRoutingTimeoutAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	cfg := config.Default(t.TempDir())
+	// Default queryRewriting is false; llmModel set for extraction/sleep.
+	cfg.Memory.LLMModel = "openai:gpt-4o"
+
+	emb := &fakeEmbedder{
+		provider: &embeddings.Provider{Type: "local", Model: "fake"},
+		vecFn:    func(string) ([]float32, error) { return []float32{1, 0}, nil },
+	}
+	fl := &fakeLLM{
+		model: "openai:gpt-4o",
+		fn: func(ctx context.Context, req llm.Request) (*llm.Response, error) {
+			if strings.Contains(req.System, "query optimizer") {
+				if req.Model == "" {
+					// Simulate slow default llmModel exceeding tight rewriteTimeoutMs.
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return &llm.Response{Text: "User prefers zero-CGO Go"}, nil
+			}
+			if strings.Contains(req.System, "memory management assistant") {
+				return &llm.Response{Text: `[{"operation":"add","content":"Uses Go 1.26","durability":"permanent"}]`}, nil
+			}
+			if strings.Contains(req.System, "memory cleanup assistant") {
+				return &llm.Response{Text: `[]`}, nil
+			}
+			return &llm.Response{Text: `{"isDuplicate":false}`}, nil
+		},
+	}
+
+	now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	svc := NewService(db, func() *config.Config { return cfg }, emb)
+	defer svc.Close()
+	svc.LLM = fl
+	svc.rewrite.nowFn = func() time.Time { return now }
+
+	if _, err := svc.Create(ctx, store.CreateInput{Content: "User prefers zero-CGO Go"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default queryRewriting=false skips LLM completely on Search, while explicit RewriteQuery=&true triggers rewrite.
+	if sr, err := svc.Search(ctx, SearchRequest{Query: "我偏好什么语言", Limit: 5}); err != nil {
+		t.Fatal(err)
+	} else if sr.RewrittenQuery != "" || len(fl.calls) != 0 {
+		t.Fatalf("default queryRewriting=false must not call LLM, got rewritten=%q calls=%d", sr.RewrittenQuery, len(fl.calls))
+	}
+	if got := svc.effectiveRewriteBudget(); got != 3*time.Second {
+		t.Fatalf("expected default effectiveRewriteBudget=3s, got %v", got)
+	}
+
+	// 2. Config-driven rewriteTimeoutMs controls RewriteQuery budget; slow fallback llmModel trips its own 30m breaker.
+	cfg.Memory.QueryRewriting = true
+	cfg.Memory.RewriteTimeoutMs = 15 // unit-test direct config value (clamped by Load, direct here for fast test)
+	for range 3 {
+		q, ok := svc.RewriteQuery(ctx, "我偏好什么语言")
+		if ok || q != "我偏好什么语言" {
+			t.Fatalf("expected timeout fallback on slow llmModel, got %q ok=%v", q, ok)
+		}
+	}
+	if len(fl.calls) != 3 || fl.calls[0].Model != "" {
+		t.Fatalf("expected 3 fallback llmModel calls with empty override, got %+v", fl.calls)
+	}
+
+	// 3. Switching to a dedicated fast rewriteModel bypasses the slow llmModel's rest window and passes req.Model.
+	cfg.Memory.RewriteModel = "google:gemini-2.5-flash"
+	cfg.Memory.RewriteTimeoutMs = 200
+	sr, err := svc.Search(ctx, SearchRequest{Query: "我偏好什么语言", Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sr.RewrittenQuery != "User prefers zero-CGO Go" {
+		t.Fatalf("expected dedicated rewriteModel to succeed immediately, got %+v", sr)
+	}
+	lastCall := fl.calls[len(fl.calls)-1]
+	if lastCall.Model != "google:gemini-2.5-flash" {
+		t.Fatalf("expected req.Model=google:gemini-2.5-flash, got %q", lastCall.Model)
+	}
+
+	// 4. Explicit per-request RewriteQuery=&true works even when config queryRewriting=false.
+	cfg.Memory.QueryRewriting = false
+	wantRewrite := true
+	if sr2, err := svc.Search(ctx, SearchRequest{Query: "我偏好什么语言", Limit: 5, RewriteQuery: &wantRewrite}); err != nil {
+		t.Fatal(err)
+	} else if sr2.RewrittenQuery != "User prefers zero-CGO Go" {
+		t.Fatalf("explicit RewriteQuery=true should run even when config default is false, got %+v", sr2)
+	}
+
+	// 5. Extract MUST continue using memory.llmModel (req.Model == ""), unaffected by memory.rewriteModel.
+	beforeExtract := len(fl.calls)
+	exRes, err := svc.Extract(ctx, ExtractRequest{
+		Messages: []TurnMessage{
+			{Role: "user", Content: "We use Go 1.26"},
+			{Role: "assistant", Content: "Noted"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exRes.UsedModel != "openai:gpt-4o" {
+		t.Fatalf("expected Extract UsedModel=openai:gpt-4o, got %q", exRes.UsedModel)
+	}
+	for _, c := range fl.calls[beforeExtract:] {
+		if c.Model != "" {
+			t.Fatalf("Extract must not inherit memory.rewriteModel, got req.Model=%q", c.Model)
+		}
+	}
+
+	// 6. memory.rewriteModel="disabled" disables rewriting without falling back to memory.llmModel.
+	cfg.Memory.QueryRewriting = true
+	cfg.Memory.RewriteModel = "disabled"
+	beforeDisabled := len(fl.calls)
+	if q, ok := svc.RewriteQuery(ctx, "我偏好什么语言"); ok || q != "我偏好什么语言" || len(fl.calls) != beforeDisabled {
+		t.Fatalf("rewriteModel=disabled must skip LLM without fallback, got q=%q ok=%v newCalls=%d", q, ok, len(fl.calls)-beforeDisabled)
+	}
+
+	// 7. Layer 3 sleep consolidation MUST continue using memory.llmModel (req.Model == ""), unaffected by memory.rewriteModel.
+	cfg.Memory.RewriteModel = "google:gemini-2.5-flash"
+	cfg.Memory.Sleep.LLMEnabled = true
+	cfg.Memory.Sleep.LLMMergeLow = 0.75
+	cfg.Memory.Sleep.SimilarityMergeThreshold = 0.99
+	sleepDB := openTestDB(t)
+	sleepFl := &fakeLLM{
+		model: "openai:gpt-4o",
+		fn: func(_ context.Context, req llm.Request) (*llm.Response, error) {
+			if req.Model != "" {
+				t.Errorf("sleep Layer 3 must not use memory.rewriteModel, got req.Model=%q", req.Model)
+			}
+			return &llm.Response{Text: `{"delete":[],"synthesize":[]}`}, nil
+		},
+	}
+	sleepEmb := &fakeEmbedder{
+		provider: &embeddings.Provider{Type: "local", Model: "dim2"},
+		vecFn: func(text string) ([]float32, error) {
+			if strings.Contains(text, "one") {
+				return []float32{1, 0}, nil
+			}
+			return []float32{0.85, 0.526}, nil
+		},
+	}
+	sleepSvc := NewService(sleepDB, func() *config.Config { return cfg }, sleepEmb)
+	defer sleepSvc.Close()
+	sleepSvc.LLM = sleepFl
+	if _, err := sleepSvc.Create(ctx, store.CreateInput{Content: "memory cluster item one"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sleepSvc.Create(ctx, store.CreateInput{Content: "memory cluster item two"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sleepSvc.RunSleepCycle(ctx, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if len(sleepFl.calls) == 0 {
+		t.Fatal("expected sleep Layer 3 to invoke LLM")
+	}
+
+	// 8. Real *llm.Client with dedicated memory.rewriteModel works even when memory.llmModel is empty, while Extract skips.
+	var gotModel string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotModel = body.Model
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"User prefers fast rewrite"}}]}`))
+	}))
+	defer ts.Close()
+
+	realCfg := config.Default(t.TempDir())
+	realCfg.Memory.QueryRewriting = true
+	realCfg.Memory.LLMModel = ""
+	realCfg.Memory.RewriteModel = "fastlocal:qwen-rewrite"
+	realCfg.Memory.RewriteTimeoutMs = 2000
+	realCfg.Memory.Providers["fastlocal"] = config.ProviderConfig{
+		Type:    "openai",
+		BaseURL: ts.URL,
+		Enabled: true,
+	}
+	realDB := openTestDB(t)
+	realSvc := NewService(realDB, func() *config.Config { return realCfg }, emb)
+	defer realSvc.Close()
+	realSvc.LLM = &llm.Client{Cfg: func() *config.Config { return realCfg }, HTTPClient: ts.Client()}
+
+	if rq, ok := realSvc.RewriteQuery(ctx, "我想快速改写"); !ok || rq != "User prefers fast rewrite" || gotModel != "qwen-rewrite" {
+		t.Fatalf("real *llm.Client dedicated rewriteModel failed: ok=%v rq=%q gotModel=%q", ok, rq, gotModel)
+	}
+	if ex, err := realSvc.Extract(ctx, ExtractRequest{
+		Messages: []TurnMessage{{Role: "user", Content: "hi"}, {Role: "assistant", Content: "hello"}},
+	}); err != nil || ex.Skipped != "no LLM model configured" {
+		t.Fatalf("Extract must stay skipped when llmModel is empty despite rewriteModel set: ex=%+v err=%v", ex, err)
 	}
 }
 

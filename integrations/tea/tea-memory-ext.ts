@@ -15,14 +15,14 @@
 
 import {
   DaemonRequestError, callDaemon, clearPersistedNotice, hasPersistedNotice, isMemoryInitialized,
-  isOlderDaemonVersion, markPersistedNotice, normalizeExtensionOptions, resolveDataDir, sanitizeTerminal,
+  isOlderDaemonVersion, markPersistedNotice, normalizeExtensionOptions, resolveDataDir, resolveRecallTimeoutMs, sanitizeTerminal,
 } from "./daemon-client.ts";
 import type { ExtensionContextLike, PinnedRecall, RecalledMemory, SessionState, TeaMemoryExtensionOptions } from "./daemon-client.ts";
 import { MEMORY_SUBCOMMANDS, handleMemoryCommand } from "./memory-commands.ts";
 import { normalizeGitRemoteUrl, resolveProjectId, resolveProjectScope } from "./project-id.ts";
 import type { ProjectScope } from "./project-id.ts";
 
-export { isMemoryInitialized, isOlderDaemonVersion, normalizeExtensionOptions, normalizeGitRemoteUrl, resolveDataDir, resolveProjectId, resolveProjectScope };
+export { isMemoryInitialized, isOlderDaemonVersion, normalizeExtensionOptions, normalizeGitRemoteUrl, resolveDataDir, resolveProjectId, resolveProjectScope, resolveRecallTimeoutMs };
 export type { ExtensionContextLike, PinnedRecall, ProjectScope, TeaMemoryExtensionOptions };
 
 export interface ContextMessageLike {
@@ -58,7 +58,6 @@ interface RetrieveResponse {
   skipped?: string;
 }
 
-const RECALL_TIMEOUT_MS = 2500;
 const EXTRACT_TIMEOUT_MS = 30_000;
 const DEFAULT_RECALL_DEDUP_TURNS = 5;
 const TRANSIENT_BACKFILL_WARNING = "vectors are being backfilled in the background";
@@ -216,8 +215,9 @@ async function fetchAndPinRecall(
   if (scope.projectAliases.length > 0) payload.projectAliases = scope.projectAliases;
   if (excludeIds.length > 0) payload.excludeIds = excludeIds;
   try {
+    const recallTimeoutMs = resolveRecallTimeoutMs(state.dataDir, state.env, state.recallTimeoutMs);
     const res = await callDaemon<RetrieveResponse>(
-      state, "POST", "/api/memories/retrieve", payload, RECALL_TIMEOUT_MS, notifyUpgradeFailed(state, ctx),
+      state, "POST", "/api/memories/retrieve", payload, recallTimeoutMs, notifyUpgradeFailed(state, ctx),
     );
     if (state.sessionEpoch !== epoch) return;
     if (!res) {
@@ -336,6 +336,9 @@ export function registerTeaMemoryExtension(pi: ExtensionAPILike, envOrOpts?: Nod
   const recallDedupTurns = typeof opts.recallDedupTurns === "number" && Number.isFinite(opts.recallDedupTurns)
     ? Math.max(0, Math.floor(opts.recallDedupTurns))
     : DEFAULT_RECALL_DEDUP_TURNS;
+  const recallTimeoutMs = typeof opts.recallTimeoutMs === "number" && Number.isFinite(opts.recallTimeoutMs) && opts.recallTimeoutMs > 0
+    ? Math.floor(opts.recallTimeoutMs)
+    : undefined;
   const state: SessionState = {
     dataDir: opts.dataDir?.trim() || resolveDataDir(env),
     env,
@@ -344,6 +347,7 @@ export function registerTeaMemoryExtension(pi: ExtensionAPILike, envOrOpts?: Nod
     autoRestartOnVersionMismatch: opts.autoRestartOnVersionMismatch ?? true,
     standbyWhenUninitialized: opts.standbyWhenUninitialized ?? false,
     recallDedupTurns,
+    recallTimeoutMs,
     paused: false,
     sessionEpoch: 0,
     upgradeAttempted: false,

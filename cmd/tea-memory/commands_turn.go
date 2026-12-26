@@ -25,6 +25,7 @@ func cmdRetrieve(ctx context.Context, gf *appFlags, cfg *config.Config, args []s
 	agentID := fs.String("agent", "", "Filter by agent ID")
 	userID := fs.String("user", "", "Filter by user namespace")
 	threadID := fs.String("thread", "", "Filter by thread ID")
+	rewrite := fs.Bool("rewrite", false, "Enable LLM query rewriting")
 	noRewrite := fs.Bool("no-rewrite", false, "Disable LLM query rewriting")
 	auto := fs.Bool("auto", false, "Honor memory.enabled and memory.autoRetrieve config flags")
 	if err := fs.Parse(args); err != nil {
@@ -47,10 +48,11 @@ func cmdRetrieve(ctx context.Context, gf *appFlags, cfg *config.Config, args []s
 	if *userID != "" {
 		req.UserIDs = []string{*userID}
 	}
-	if *noRewrite {
-		f := false
-		req.RewriteQuery = &f
+	rw, err := resolveRewriteFlag(*rewrite, *noRewrite)
+	if err != nil {
+		return err
 	}
+	req.RewriteQuery = rw
 
 	b, err := openBackend(ctx, gf, cfg)
 	if err != nil {

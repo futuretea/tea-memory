@@ -98,6 +98,7 @@ exit 1
     assert.equal(mod.SUPPORTED_TARGETS.length, 4);
     assert.equal(mod.normalizeGitRemoteUrl("git@github.com:FutureTea/tea-memory.git"), "github.com/futuretea/tea-memory");
     assert.deepEqual(mod.resolveProjectScope(tmpRoot), { projectId: path.basename(tmpRoot), projectAliases: [] });
+    assert.equal(mod.resolveRecallTimeoutMs(dataDir, {}), 2500);
 
     // 3. Binary resolution: platform match, TEA_MEMORY_BIN override, and unsupported platform fallback.
     const currentId = `${process.platform}-${process.arch}`;

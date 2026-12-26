@@ -18,6 +18,7 @@ import {
   resolveDataDir,
   resolveProjectId,
   resolveProjectScope,
+  resolveRecallTimeoutMs,
 } from "./ext/tea-memory-ext.mjs";
 
 const requireFromHere = createRequire(import.meta.url);
@@ -40,6 +41,7 @@ export {
   resolveDataDir,
   resolveProjectId,
   resolveProjectScope,
+  resolveRecallTimeoutMs,
 };
 
 function defaultResolvePkg(specifier) {

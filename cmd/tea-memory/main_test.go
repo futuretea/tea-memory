@@ -648,3 +648,101 @@ func TestConfigSetRetrievalAndSummarizeKnobs(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigSetRewriteKnobsFlagsAndDoctor(t *testing.T) {
+	dir := t.TempDir()
+	// Transient rewrite env overrides MUST NOT leak into config.json on config set.
+	t.Setenv("TEA_MEMORY_REWRITE_MODEL", "openai:ephemeral-rewrite")
+	t.Setenv("TEA_MEMORY_REWRITE_TIMEOUT_MS", "9000")
+
+	for _, args := range [][]string{
+		{"--data-dir", dir, "config", "set", "memory.queryRewriting", "true"},
+		{"--data-dir", dir, "config", "set", "memory.rewriteModel", "openai:gpt-4o-mini"},
+		{"--data-dir", dir, "config", "set", "memory.rewriteTimeoutMs", "100"},
+		{"--data-dir", dir, "config", "set", "memory.rewriteTimeoutMs", "30000"},
+		{"--data-dir", dir, "config", "set", "memory.rewriteTimeoutMs", "4500"},
+	} {
+		var o, e bytes.Buffer
+		if code := run(args, &o, &e); code != 0 {
+			t.Fatalf("config set %v failed (%d): %s %s", args, code, o.String(), e.String())
+		}
+	}
+	loaded, err := config.LoadFile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.Memory.QueryRewriting || loaded.Memory.RewriteModel != "openai:gpt-4o-mini" || loaded.Memory.RewriteTimeoutMs != 4500 {
+		t.Fatalf("unexpected persisted rewrite config: %+v", loaded.Memory)
+	}
+
+	// Clearing rewriteModel to empty and setting "disabled" must both succeed.
+	for _, val := range []string{"disabled", ""} {
+		var o, e bytes.Buffer
+		if code := run([]string{"--data-dir", dir, "config", "set", "memory.rewriteModel", val}, &o, &e); code != 0 {
+			t.Fatalf("config set memory.rewriteModel %q failed: %s %s", val, o.String(), e.String())
+		}
+	}
+
+	// Invalid rewriteModel / rewriteTimeoutMs values must be rejected.
+	for _, bad := range [][]string{
+		{"--data-dir", dir, "config", "set", "memory.rewriteModel", "no-colon-model"},
+		{"--data-dir", dir, "config", "set", "memory.rewriteModel", ":missing-provider"},
+		{"--data-dir", dir, "config", "set", "memory.rewriteModel", "openai:"},
+		{"--data-dir", dir, "config", "set", "memory.rewriteTimeoutMs", "99"},
+		{"--data-dir", dir, "config", "set", "memory.rewriteTimeoutMs", "30001"},
+		{"--data-dir", dir, "config", "set", "memory.rewriteTimeoutMs", "0"},
+		{"--data-dir", dir, "config", "set", "memory.rewriteTimeoutMs", "fast"},
+	} {
+		var o, e bytes.Buffer
+		if code := run(bad, &o, &e); code == 0 {
+			t.Fatalf("expected invalid config set %v to fail", bad)
+		}
+	}
+
+	// Mutually exclusive --rewrite and --no-rewrite flags must fail on both search and retrieve.
+	for _, cmd := range []string{"search", "retrieve"} {
+		var o, e bytes.Buffer
+		if code := run([]string{"--data-dir", dir, "--direct", cmd, "--rewrite", "--no-rewrite", "hello"}, &o, &e); code == 0 {
+			t.Fatalf("expected %s --rewrite --no-rewrite to fail", cmd)
+		}
+	}
+
+	// doctor --json reports rewrite readiness, dedicated vs fallback model, and timeout.
+	docDir := t.TempDir()
+	t.Setenv("TEA_MEMORY_REWRITE_MODEL", "")
+	t.Setenv("TEA_MEMORY_REWRITE_TIMEOUT_MS", "")
+	t.Setenv("OPENAI_API_KEY", "test-doctor-key")
+	cfg := config.Default(docDir)
+	cfg.Memory.QueryRewriting = true
+	cfg.Memory.RewriteModel = "openai:gpt-4o-mini"
+	cfg.Memory.RewriteTimeoutMs = 4200
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var docOut, docErr bytes.Buffer
+	if code := run([]string{"--data-dir", docDir, "doctor", "--json"}, &docOut, &docErr); code != 0 {
+		t.Fatalf("doctor failed: %s %s", docOut.String(), docErr.String())
+	}
+	var report map[string]any
+	if err := json.Unmarshal(docOut.Bytes(), &report); err != nil {
+		t.Fatalf("parse doctor JSON: %v", err)
+	}
+	if report["queryRewriting"] != true || report["rewriteReady"] != true ||
+		report["rewriteModel"] != "openai:gpt-4o-mini" || int(report["rewriteTimeoutMs"].(float64)) != 4200 {
+		t.Fatalf("unexpected doctor rewrite report: %+v", report)
+	}
+
+	// doctor --json with queryRewriting=true and rewriteModel="disabled" reports explicit disabled hint.
+	cfg.Memory.LLMModel = "openai:gpt-4o"
+	cfg.Memory.RewriteModel = "disabled"
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var disOut, disErr bytes.Buffer
+	if code := run([]string{"--data-dir", docDir, "doctor", "--json"}, &disOut, &disErr); code != 0 {
+		t.Fatalf("doctor (disabled rewriteModel) failed: %s %s", disOut.String(), disErr.String())
+	}
+	if !strings.Contains(disOut.String(), `memory.rewriteModel is \"disabled\"`) {
+		t.Fatalf("expected explicit disabled rewriteModel diagnostic, got:\n%s", disOut.String())
+	}
+}

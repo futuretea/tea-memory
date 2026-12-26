@@ -53,7 +53,7 @@ Run read-only `tea-memory doctor --json` (and inspect `search`/`retrieve` warnin
 - **Model or vector dimension mismatch** (`doctor`: `needsRebuild: true` or `withoutVectors > 0`; `search`/`retrieve`: `"vector dimension mismatch"`): run `tea-memory rebuild --json` (atomic swap; aborts without wiping existing vectors on failure).
 - **Extraction failures** (`doctor`: `extractHealth.consecutiveErrors > 0`): verify `memory.llmModel` (`tea-memory config show --json`), API key env var or provider config, and network reachability.
 - **Stale daemon metadata or version drift** (`doctor`: `staleDaemonMeta: true`): run `tea-memory daemon restart --json` (never delete `daemon.lock` manually).
-- **Recall noise or budget tuning**: adjust `memory.similarityThreshold` (`0..1`), `memory.maxRetrievedMemories` (`1..20`), `memory.autoRetrieve`, or `memory.autoSummarize` via `tea-memory config set <key> <value>` (or pause one `@futuretea/tea` session via `/memory pause` / `/memory resume`).
+- **Recall noise, latency, or rewrite tuning**: adjust `memory.similarityThreshold` (`0..1`), `memory.maxRetrievedMemories` (`1..20`), `memory.autoRetrieve`, `memory.autoSummarize`, `memory.queryRewriting` (defaults to `false` for fast local vector recall), `memory.rewriteModel` (optional fast model separate from `memory.llmModel`), or `memory.rewriteTimeoutMs` (`100..30000`, default `3000`) via `tea-memory config set <key> <value>` (or pause one `@futuretea/tea` session via `/memory pause` / `/memory resume`).
 - **Consolidation & recovery**:
   ```bash
   tea-memory sleep preview --json

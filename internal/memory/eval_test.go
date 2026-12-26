@@ -6,10 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/futuretea/tea-memory/internal/config"
 	"github.com/futuretea/tea-memory/internal/embeddings"
+	"github.com/futuretea/tea-memory/internal/llm"
 	"github.com/futuretea/tea-memory/internal/store"
 )
 
@@ -259,5 +262,207 @@ func TestHybridSearchFusesLexicalSignalsAndPreservesSemanticFloor(t *testing.T) 
 	}
 	if !rescued {
 		t.Fatalf("expected unvectorized WaitLockReleased memory rescued via camelCase lexical signal, got %+v", srRescue.Results)
+	}
+}
+
+func TestRewriteModelsAndTimeoutLatencyQualityMatrix(t *testing.T) {
+	// Deterministic latency & retrieval-quality benchmark comparing:
+	// 1. Default direct local vector recall (queryRewriting=false)
+	// 2. Dedicated fast rewriteModel within rewriteTimeoutMs
+	// 3. Slow fallback llmModel under tight timeout (timeout fallback + 3-hit circuit breaker)
+	// 4. Slow fallback llmModel under enlarged rewriteTimeoutMs
+	type pair struct {
+		key     string
+		memory  string
+		query   string
+		rewrote string
+		memVec  []float32
+		rawVec  []float32 // weaker cross-lingual vector before rewrite
+		rewVec  []float32 // aligned English attribute vector after rewrite
+	}
+	cases := []pair{
+		{key: "name", memory: "User's name is Alex Chen", query: "我叫什么名字", rewrote: "User's name is", memVec: []float32{1, 0, 0, 0, 0, 0}, rawVec: []float32{0.55, 0.83, 0, 0, 0, 0}, rewVec: []float32{0.99, 0.10, 0, 0, 0, 0}},
+		{key: "lang", memory: "User prefers Go without CGO", query: "平时写工具偏爱啥语言", rewrote: "User prefers Go programming language", memVec: []float32{0, 1, 0, 0, 0, 0}, rawVec: []float32{0.82, 0.57, 0, 0, 0, 0}, rewVec: []float32{0.10, 0.99, 0, 0, 0, 0}},
+		{key: "city", memory: "User lives in Hangzhou", query: "我现在住哪座城市", rewrote: "User lives in location city", memVec: []float32{0, 0, 1, 0, 0, 0}, rawVec: []float32{0, 0.83, 0.55, 0, 0, 0}, rewVec: []float32{0, 0.10, 0.99, 0, 0, 0}},
+		{key: "db", memory: "Project uses SQLite WAL mode", query: "数据落盘选的什么库", rewrote: "Project database storage SQLite WAL", memVec: []float32{0, 0, 0, 1, 0, 0}, rawVec: []float32{0, 0, 0.82, 0.57, 0, 0}, rewVec: []float32{0, 0, 0.10, 0.99, 0, 0}},
+		{key: "auth", memory: "Loopback daemon requires 0600 bearer token", query: "本地服务怎么鉴权的", rewrote: "daemon authentication bearer token", memVec: []float32{0, 0, 0, 0, 1, 0}, rawVec: []float32{0, 0, 0, 0.83, 0.55, 0}, rewVec: []float32{0, 0, 0, 0.10, 0.99, 0}},
+		{key: "test", memory: "Always run make ci before release", query: "发版前必须跑啥检查", rewrote: "release verification make ci tests", memVec: []float32{0, 0, 0, 0, 0, 1}, rawVec: []float32{0.82, 0, 0, 0, 0, 0.57}, rewVec: []float32{0.10, 0, 0, 0, 0, 0.99}},
+	}
+
+	vecByText := map[string][]float32{}
+	rewriteByQuery := map[string]string{}
+	for _, c := range cases {
+		vecByText[c.memory] = c.memVec
+		vecByText[c.query] = c.rawVec
+		vecByText[c.rewrote] = c.rewVec
+		rewriteByQuery[c.query] = c.rewrote
+	}
+
+	type scenario struct {
+		name           string
+		queryRewriting bool
+		rewriteModel   string
+		timeoutMs      int
+		fastDelay      time.Duration
+		slowDelay      time.Duration
+		wantR1Min      float64
+		wantR3Min      float64
+		wantRewrites   int
+		wantLLMCalls   int
+	}
+	scenarios := []scenario{
+		{
+			name:           "default-no-rewrite",
+			queryRewriting: false,
+			rewriteModel:   "",
+			timeoutMs:      3000,
+			fastDelay:      10 * time.Millisecond,
+			slowDelay:      60 * time.Millisecond,
+			wantR1Min:      0.0,
+			wantR3Min:      1.0,
+			wantRewrites:   0,
+			wantLLMCalls:   0,
+		},
+		{
+			name:           "dedicated-fast-rewrite",
+			queryRewriting: true,
+			rewriteModel:   "google:fast-rewrite",
+			timeoutMs:      80,
+			fastDelay:      10 * time.Millisecond,
+			slowDelay:      60 * time.Millisecond,
+			wantR1Min:      1.0,
+			wantR3Min:      1.0,
+			wantRewrites:   len(cases),
+			wantLLMCalls:   len(cases),
+		},
+		{
+			name:           "slow-llm-tight-timeout-fallback-and-breaker",
+			queryRewriting: true,
+			rewriteModel:   "",
+			timeoutMs:      20,
+			fastDelay:      10 * time.Millisecond,
+			slowDelay:      60 * time.Millisecond,
+			wantR1Min:      0.0,
+			wantR3Min:      1.0, // fallback vector recall preserves 100% R@3
+			wantRewrites:   0,
+			wantLLMCalls:   3, // 3 overruns open 30m circuit breaker; remaining 3 skip LLM
+		},
+		{
+			name:           "slow-llm-enlarged-timeout",
+			queryRewriting: true,
+			rewriteModel:   "",
+			timeoutMs:      150,
+			fastDelay:      10 * time.Millisecond,
+			slowDelay:      60 * time.Millisecond,
+			wantR1Min:      1.0,
+			wantR3Min:      1.0,
+			wantRewrites:   len(cases),
+			wantLLMCalls:   len(cases),
+		},
+	}
+
+	ctx := context.Background()
+	for _, sc := range scenarios {
+		db := openTestDB(t)
+		cfg := config.Default(t.TempDir())
+		cfg.Memory.LLMModel = "openai:slow-llm"
+		cfg.Memory.QueryRewriting = sc.queryRewriting
+		cfg.Memory.RewriteModel = sc.rewriteModel
+		cfg.Memory.RewriteTimeoutMs = sc.timeoutMs
+
+		emb := &fakeEmbedder{
+			provider: &embeddings.Provider{Type: "local", Model: "sim6"},
+			vecFn: func(text string) ([]float32, error) {
+				if v, ok := vecByText[text]; ok {
+					return v, nil
+				}
+				return []float32{0.1, 0.1, 0.1, 0.1, 0.1, 0.1}, nil
+			},
+		}
+		fl := &fakeLLM{
+			model: "openai:slow-llm",
+			fn: func(ctx context.Context, req llm.Request) (*llm.Response, error) {
+				delay := sc.slowDelay
+				if req.Model == "google:fast-rewrite" {
+					delay = sc.fastDelay
+				}
+				timer := time.NewTimer(delay)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+				for q, rw := range rewriteByQuery {
+					if strings.Contains(req.Prompt, q) {
+						return &llm.Response{Text: rw}, nil
+					}
+				}
+				return &llm.Response{Text: req.Prompt}, nil
+			},
+		}
+
+		svc := NewService(db, func() *config.Config { return cfg }, emb)
+		svc.LLM = fl
+		idToKey := make(map[string]string, len(cases))
+		for _, c := range cases {
+			cr, err := svc.Create(ctx, store.CreateInput{Content: c.memory})
+			if err != nil {
+				t.Fatal(err)
+			}
+			idToKey[cr.Memory.ID] = c.key
+		}
+
+		latencies := make([]time.Duration, 0, len(cases))
+		hit1, hit3, rewrites := 0, 0, 0
+		mrrSum := 0.0
+		rec := false
+		for _, c := range cases {
+			start := time.Now()
+			sr, err := svc.Search(ctx, SearchRequest{Query: c.query, Limit: 3, Threshold: 0.1, RecordAccess: &rec})
+			elapsed := time.Since(start)
+			if err != nil || sr.ByWords {
+				t.Fatalf("%s query %s failed: sr=%+v err=%v", sc.name, c.key, sr, err)
+			}
+			latencies = append(latencies, elapsed)
+			if sr.RewrittenQuery != "" {
+				rewrites++
+			}
+			for i, r := range sr.Results {
+				if idToKey[r.ID] == c.key {
+					if i == 0 {
+						hit1++
+					}
+					if i < 3 {
+						hit3++
+					}
+					mrrSum += 1.0 / float64(i+1)
+					break
+				}
+			}
+		}
+		svc.Close()
+
+		slices.Sort(latencies)
+		p50 := latencies[len(latencies)/2]
+		p95 := latencies[len(latencies)-1]
+		r1 := float64(hit1) / float64(len(cases))
+		r3 := float64(hit3) / float64(len(cases))
+		mrr := mrrSum / float64(len(cases))
+		t.Logf("MATRIX %-44s R@1=%.2f R@3=%.2f MRR@3=%.2f rewrites=%d/%d llmCalls=%d p50=%v max=%v",
+			sc.name, r1, r3, mrr, rewrites, len(cases), len(fl.calls), p50.Round(time.Millisecond), p95.Round(time.Millisecond))
+
+		if r1 < sc.wantR1Min {
+			t.Fatalf("%s R@1=%.2f < want %.2f", sc.name, r1, sc.wantR1Min)
+		}
+		if r3 < sc.wantR3Min {
+			t.Fatalf("%s R@3=%.2f < want %.2f", sc.name, r3, sc.wantR3Min)
+		}
+		if rewrites != sc.wantRewrites {
+			t.Fatalf("%s rewrites=%d want %d", sc.name, rewrites, sc.wantRewrites)
+		}
+		if len(fl.calls) != sc.wantLLMCalls {
+			t.Fatalf("%s llmCalls=%d want %d", sc.name, len(fl.calls), sc.wantLLMCalls)
+		}
 	}
 }

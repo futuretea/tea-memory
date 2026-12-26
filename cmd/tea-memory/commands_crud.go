@@ -73,6 +73,21 @@ func cmdAdd(ctx context.Context, gf *appFlags, cfg *config.Config, args []string
 	return nil
 }
 
+func resolveRewriteFlag(rewrite, noRewrite bool) (*bool, error) {
+	if rewrite && noRewrite {
+		return nil, errors.New("--rewrite and --no-rewrite cannot be combined")
+	}
+	if rewrite {
+		t := true
+		return &t, nil
+	}
+	if noRewrite {
+		f := false
+		return &f, nil
+	}
+	return nil, nil
+}
+
 func cmdSearch(ctx context.Context, gf *appFlags, cfg *config.Config, args []string) error {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	fs.SetOutput(gf.stderr)
@@ -82,6 +97,7 @@ func cmdSearch(ctx context.Context, gf *appFlags, cfg *config.Config, args []str
 	onlyProject := fs.String("only-project", "", "Filter strictly to this project")
 	agentID := fs.String("agent", "", "Filter by agent ID")
 	userID := fs.String("user", "", "Filter by user namespace")
+	rewrite := fs.Bool("rewrite", false, "Enable LLM query rewriting for this search")
 	noRewrite := fs.Bool("no-rewrite", false, "Disable LLM query rewriting for this search")
 	var tags stringSliceFlag
 	fs.Var(&tags, "tag", "Filter by tag (repeatable)")
@@ -104,10 +120,11 @@ func cmdSearch(ctx context.Context, gf *appFlags, cfg *config.Config, args []str
 	if *userID != "" {
 		req.UserIDs = []string{*userID}
 	}
-	if *noRewrite {
-		f := false
-		req.RewriteQuery = &f
+	rw, err := resolveRewriteFlag(*rewrite, *noRewrite)
+	if err != nil {
+		return err
 	}
+	req.RewriteQuery = rw
 
 	b, err := openBackend(ctx, gf, cfg)
 	if err != nil {

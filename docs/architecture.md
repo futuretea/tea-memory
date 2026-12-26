@@ -51,7 +51,7 @@ flowchart TD
     Q["Query"] --> E{"Embedder & vectors ready?"}
     E -- "No / undownloaded / dim mismatch" --> WORDS["CJK-aware IDF lexical search"]
     E -- "Yes (vecCnt > 0)" --> RW{"Rewrite enabled & breaker closed?"}
-    RW -- "Yes" --> LLM["LLM rewrite (1.5s budget)"]
+    RW -- "Yes" --> LLM["LLM rewrite (rewriteModel/llmModel, default 3s budget)"]
     LLM -- "In budget" --> VEC["Embed rewritten query & cosine scan"]
     LLM -- "Overrun / error" --> VEC0["Embed original query & cosine scan"]
     RW -- "No" --> VEC0
@@ -62,7 +62,7 @@ flowchart TD
 
 - **Hybrid vector + CJK/code lexical ranking (`internal/memory/search.go`, `words.go`, `cache.go`)**: tokenizes non-CJK words plus camelCase/PascalCase/acronym identifier sub-tokens (weight `0.7` alongside full identifier `1.0`), CJK bigrams (`1.0`/`0.5`), and single non-stop characters (`0.3`). When vectors are ready, `Search` blends cosine similarity with a bounded lexical boost (`+0.15 * lex`, zero penalty to pure semantic matches, rescuing unvectorized pending rows and breaking near-identical vector ties on exact error codes/identifiers or cross-script CJK+English queries); without vectors, it falls back cleanly to pure IDF lexical ranking. Run the offline 35-query evaluation with `go test -v -run TestRetrievalEvalLexicalBaseline ./internal/memory` (and optionally `TEA_MEMORY_EVAL_MODELS_DIR=<dir> go test -v -run TestRetrievalEvalRealLocalModels ./cmd/tea-memory` against local ONNX models).
 - **Background backfill (`FillVectors`)**: whenever `vecCnt < memCnt` and an embedder is ready, `Search` schedules a tracked background backfill (200 rows per pass, 10-minute cooldown after repeated failures) while pausing during rebuilds.
-- **Query rewriting & circuit breaker (`internal/memory/rewrite.go`)**: rewrites conversational questions into English attribute-style search phrases within a `1.5s` timeout. Three consecutive budget overruns for a model open a 30-minute rest window so slow models stop adding per-turn latency.
+- **Opt-in query rewriting & circuit breaker (`internal/memory/rewrite.go`)**: disabled by default (`memory.queryRewriting: false`) so turn-time recall runs directly against local vectors with zero remote LLM latency/cost. When explicitly enabled (in `config.json` or per request via `--rewrite` / `rewriteQuery: true`), it uses dedicated `memory.rewriteModel` (falling back to `memory.llmModel` when empty) within `memory.rewriteTimeoutMs` (default `3000ms`, `100..30000ms`). Three consecutive budget overruns for a model open a 30-minute per-model rest window so slow models stop adding per-turn latency while extraction and sleep consolidation remain strictly bound to `memory.llmModel`.
 - **Project isolation & formatting (`Retrieve`)**: same-project memories receive a `+0.05` rank boost and `(this project)` label; other-project memories receive a `-0.15` penalty and a warning telling the agent not to apply them to the current workspace.
 
 ## After-Turn Extraction & Chronology

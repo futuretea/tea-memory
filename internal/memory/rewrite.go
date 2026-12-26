@@ -10,13 +10,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/futuretea/tea-memory/internal/config"
 	"github.com/futuretea/tea-memory/internal/llm"
 	"github.com/futuretea/tea-memory/internal/redact"
 	"github.com/futuretea/tea-memory/internal/store"
 )
 
 const (
-	defaultRewriteBudget = 1500 * time.Millisecond
+	defaultRewriteBudget = time.Duration(config.DefaultRewriteTimeoutMs) * time.Millisecond
 	rewriteRestAfter     = 3
 	rewriteRestFor       = 30 * time.Minute
 )
@@ -104,22 +105,59 @@ func (b *rewriteBreaker) record(model string, late bool, budget time.Duration) {
 	}
 }
 
+type modelResolver interface {
+	Resolve(overrideModel string) (*llm.ResolvedModel, error)
+}
+
 func (s *Service) effectiveRewriteBudget() time.Duration {
 	if s.RewriteBudget > 0 {
 		return s.RewriteBudget
 	}
+	if cfg := s.currentConfig(); cfg != nil && cfg.Memory.RewriteTimeoutMs > 0 {
+		return time.Duration(cfg.Memory.RewriteTimeoutMs) * time.Millisecond
+	}
 	return defaultRewriteBudget
 }
 
-// RewriteQuery expands a user query into English semantic search terms within a strict
-// latency budget (default 1.5s) protected by a 3-overrun / 30m circuit breaker.
-// On timeout, rest, missing LLM, or error it falls back to the original query.
-func (s *Service) RewriteQuery(ctx context.Context, query string) (string, bool) {
+// resolveRewriteModel selects memory.rewriteModel when set (returning disabled
+// on "disabled"/"none"), or falls back to memory.llmModel when unset.
+func (s *Service) resolveRewriteModel() (breakerKey, overrideSpec string, ok bool) {
 	if s.LLM == nil {
-		return query, false
+		return "", "", false
+	}
+	if cfg := s.currentConfig(); cfg != nil {
+		if spec := strings.TrimSpace(cfg.Memory.RewriteModel); spec != "" {
+			if strings.EqualFold(spec, "disabled") || strings.EqualFold(spec, "none") {
+				return "", "", false
+			}
+			if mr, hasResolve := s.LLM.(modelResolver); hasResolve {
+				rm, err := mr.Resolve(spec)
+				if err != nil || rm == nil {
+					if err != nil && !errors.Is(err, llm.ErrNoModel) {
+						log.Printf("[Memory] Query rewrite model %q unavailable: %v", spec, err)
+					}
+					return "", "", false
+				}
+				return rm.ProviderID + ":" + rm.Model, spec, true
+			}
+			return spec, spec, true
+		}
 	}
 	model := s.LLM.ConfiguredModel()
-	if model == "" || s.rewrite.isResting(model) {
+	if model == "" {
+		return "", "", false
+	}
+	return model, "", true
+}
+
+// RewriteQuery expands a user query into English semantic search terms within a strict
+// latency budget (default 3s, configurable via memory.rewriteTimeoutMs) protected by a
+// 3-overrun / 30m per-model circuit breaker. Uses memory.rewriteModel when configured,
+// falling back to memory.llmModel. On timeout, rest, missing LLM, or error it falls back
+// to the original query.
+func (s *Service) RewriteQuery(ctx context.Context, query string) (string, bool) {
+	model, overrideSpec, ok := s.resolveRewriteModel()
+	if !ok || s.rewrite.isResting(model) {
 		return query, false
 	}
 	budget := s.effectiveRewriteBudget()
@@ -127,6 +165,7 @@ func (s *Service) RewriteQuery(ctx context.Context, query string) (string, bool)
 	resp, err := s.LLM.Complete(rctx, llm.Request{
 		System: rewriteSystemPrompt,
 		Prompt: redact.Text(query),
+		Model:  overrideSpec,
 	})
 	late := rctx.Err() != nil && ctx.Err() == nil
 	cancel()

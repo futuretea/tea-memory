@@ -39,6 +39,7 @@ export interface TeaMemoryExtensionOptions {
   autoRestartOnVersionMismatch?: boolean;
   standbyWhenUninitialized?: boolean;
   recallDedupTurns?: number;
+  recallTimeoutMs?: number;
 }
 
 export interface ResolveBinaryOptions {
@@ -64,6 +65,7 @@ export function resolveDataDir(env?: NodeJS.ProcessEnv): string;
 export function normalizeGitRemoteUrl(raw: string): string | null;
 export function resolveProjectScope(cwd?: string): ProjectScope;
 export function resolveProjectId(cwd?: string): string;
+export function resolveRecallTimeoutMs(dataDir: string, env?: NodeJS.ProcessEnv, explicitTimeoutMs?: number): number;
 export function extractText(content: unknown): string;
 export function isMemoryInitialized(dataDir: string): boolean;
 export function isOlderDaemonVersion(runningVersion: string | undefined, expectedVersion: string | undefined): boolean;

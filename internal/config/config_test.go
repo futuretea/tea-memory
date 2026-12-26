@@ -98,3 +98,79 @@ func TestSaveLoadAndSanitize(t *testing.T) {
 		t.Fatalf("expected hasApiKey=true")
 	}
 }
+
+func TestQueryRewriteDefaultsBackwardCompatAndEnvOverrides(t *testing.T) {
+	dir := t.TempDir()
+	def := Default(dir)
+	if def.Memory.QueryRewriting {
+		t.Fatal("expected default memory.queryRewriting=false")
+	}
+	if def.Memory.RewriteModel != "" {
+		t.Fatalf("expected default memory.rewriteModel empty, got %q", def.Memory.RewriteModel)
+	}
+	if def.Memory.RewriteTimeoutMs != DefaultRewriteTimeoutMs {
+		t.Fatalf("expected default memory.rewriteTimeoutMs=%d, got %d", DefaultRewriteTimeoutMs, def.Memory.RewriteTimeoutMs)
+	}
+
+	// Existing user config.json with queryRewriting=true and no rewriteModel/rewriteTimeoutMs must stay enabled.
+	legacyJSON := `{"memory":{"queryRewriting":true,"llmModel":"openai:gpt-4o"}}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.Memory.QueryRewriting || loaded.Memory.LLMModel != "openai:gpt-4o" ||
+		loaded.Memory.RewriteModel != "" || loaded.Memory.RewriteTimeoutMs != DefaultRewriteTimeoutMs {
+		t.Fatalf("unexpected legacy config load: %+v", loaded.Memory)
+	}
+
+	// Out-of-range rewriteTimeoutMs values clamp to [MinRewriteTimeoutMs, MaxRewriteTimeoutMs].
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{`{"memory":{"rewriteTimeoutMs":0}}`, DefaultRewriteTimeoutMs},
+		{`{"memory":{"rewriteTimeoutMs":-50}}`, DefaultRewriteTimeoutMs},
+		{`{"memory":{"rewriteTimeoutMs":20}}`, MinRewriteTimeoutMs},
+		{`{"memory":{"rewriteTimeoutMs":999999}}`, MaxRewriteTimeoutMs},
+		{`{"memory":{"rewriteModel":"  openai:gpt-4o-mini  ","rewriteTimeoutMs":4500}}`, 4500},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(tc.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := LoadFile(dir)
+		if err != nil {
+			t.Fatalf("LoadFile(%s): %v", tc.raw, err)
+		}
+		if c.Memory.RewriteTimeoutMs != tc.want {
+			t.Fatalf("LoadFile(%s): rewriteTimeoutMs=%d want %d", tc.raw, c.Memory.RewriteTimeoutMs, tc.want)
+		}
+		if tc.want == 4500 && c.Memory.RewriteModel != "openai:gpt-4o-mini" {
+			t.Fatalf("expected trimmed rewriteModel, got %q", c.Memory.RewriteModel)
+		}
+	}
+
+	// Env overrides apply to Load() without leaking into LoadFile(); SanitizedMap exposes both fields.
+	t.Setenv("TEA_MEMORY_REWRITE_MODEL", "google:gemini-2.5-flash")
+	t.Setenv("TEA_MEMORY_REWRITE_TIMEOUT_MS", "5500")
+	fileOnly, err := LoadFile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileOnly.Memory.RewriteModel != "openai:gpt-4o-mini" || fileOnly.Memory.RewriteTimeoutMs != 4500 {
+		t.Fatalf("LoadFile must ignore env overrides, got %+v", fileOnly.Memory)
+	}
+	withEnv, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withEnv.Memory.RewriteModel != "google:gemini-2.5-flash" || withEnv.Memory.RewriteTimeoutMs != 5500 {
+		t.Fatalf("Load must apply env overrides, got %+v", withEnv.Memory)
+	}
+	memMap := withEnv.SanitizedMap()["memory"].(map[string]any)
+	if memMap["rewriteModel"] != "google:gemini-2.5-flash" || memMap["rewriteTimeoutMs"] != 5500 {
+		t.Fatalf("SanitizedMap missing rewrite fields: %+v", memMap)
+	}
+}

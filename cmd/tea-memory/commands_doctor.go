@@ -42,8 +42,12 @@ func cmdDoctor(ctx context.Context, gf *appFlags, cfg *config.Config) error {
 	activeEmbed, embeddingReady, embChk := doctorEmbeddings(cfg, runner)
 	dbExists, storedEmbed, needsRebuild, withoutVecs, storeChk := doctorStorage(ctx, cfg, cl, daemonSt, daemonStErr, activeEmbed, embeddingReady)
 	llmReady, llmModel, llmChk := doctorLLM(cfg, extractHealth)
+	rewriteReady, rewriteModel, rewriteChk := doctorRewrite(cfg)
 
 	checks := []doctorCheck{daemonChk, embChk, storeChk, llmChk}
+	if rewriteChk != nil {
+		checks = append(checks, *rewriteChk)
+	}
 	report := map[string]any{
 		"version":              version,
 		"dataDir":              cfg.DataDir,
@@ -61,6 +65,10 @@ func cmdDoctor(ctx context.Context, gf *appFlags, cfg *config.Config) error {
 		"withoutVectors":       withoutVecs,
 		"llmReady":             llmReady,
 		"llmModel":             llmModel,
+		"queryRewriting":       cfg.Memory.QueryRewriting,
+		"rewriteReady":         rewriteReady,
+		"rewriteModel":         rewriteModel,
+		"rewriteTimeoutMs":     cfg.Memory.RewriteTimeoutMs,
 		"localModels":          runner.ListModels(),
 		"checks":               checks,
 	}
@@ -307,10 +315,60 @@ func doctorLLM(cfg *config.Config, extractHealth *memory.ExtractHealth) (ready b
 			Summary: fmt.Sprintf("%s (config ready; remote liveness not probed)", model),
 		}
 	}
+	skipped := "extraction and Layer 3 sleep skipped"
+	if cfg.Memory.QueryRewriting && strings.TrimSpace(cfg.Memory.RewriteModel) == "" {
+		skipped = "extraction/query rewrite/Layer 3 sleep skipped"
+	}
 	return false, "", doctorCheck{
 		Name:    "llm",
 		Status:  "warn",
-		Summary: fmt.Sprintf("not ready (%v; extraction/query rewrite/Layer 3 sleep skipped)", err),
+		Summary: fmt.Sprintf("not ready (%v; %s)", err, skipped),
 		Hint:    "run `tea-memory config set memory.llmModel <provider:model>` and supply provider credentials",
+	}
+}
+
+func doctorRewrite(cfg *config.Config) (ready bool, model string, chk *doctorCheck) {
+	spec := strings.TrimSpace(cfg.Memory.RewriteModel)
+	llmClient := &llm.Client{Cfg: func() *config.Config { return cfg }}
+	rm, err := llmClient.Resolve(spec)
+	if err == nil && rm != nil {
+		model = rm.ProviderID + ":" + rm.Model
+		ready = true
+	}
+	if !cfg.Memory.QueryRewriting {
+		if spec != "" && !strings.EqualFold(spec, "disabled") && !strings.EqualFold(spec, "none") && !ready {
+			return false, "", &doctorCheck{
+				Name:    "rewrite",
+				Status:  "warn",
+				Summary: fmt.Sprintf("queryRewriting is off, and configured rewriteModel %q is not ready (%v)", spec, err),
+				Hint:    "fix memory.rewriteModel/providers or clear it via `tea-memory config set memory.rewriteModel \"\"`",
+			}
+		}
+		return ready, model, nil
+	}
+	if ready {
+		origin := "dedicated"
+		if spec == "" {
+			origin = "fallback to memory.llmModel"
+		}
+		return true, model, &doctorCheck{
+			Name:    "rewrite",
+			Status:  "ok",
+			Summary: fmt.Sprintf("%s (%s, timeout=%dms; remote liveness not probed)", model, origin, cfg.Memory.RewriteTimeoutMs),
+		}
+	}
+	if strings.EqualFold(spec, "disabled") || strings.EqualFold(spec, "none") {
+		return false, "", &doctorCheck{
+			Name:    "rewrite",
+			Status:  "warn",
+			Summary: fmt.Sprintf("enabled, but memory.rewriteModel is %q (falls back to original query)", spec),
+			Hint:    `clear memory.rewriteModel via ` + "`tea-memory config set memory.rewriteModel \"\"`" + ` to inherit memory.llmModel, set a dedicated provider:model, or disable memory.queryRewriting`,
+		}
+	}
+	return false, "", &doctorCheck{
+		Name:    "rewrite",
+		Status:  "warn",
+		Summary: fmt.Sprintf("enabled, but rewrite model not ready (%v; falls back to original query)", err),
+		Hint:    "run `tea-memory config set memory.rewriteModel <provider:model>` (or set `memory.llmModel`)",
 	}
 }

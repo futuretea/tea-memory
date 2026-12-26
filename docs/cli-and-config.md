@@ -21,8 +21,8 @@ Command-specific flags must appear before positional arguments (standard Go `fla
 | Command | Key Flags | Behavior |
 |---------|-----------|----------|
 | `add [flags] <content>` | `--project`, `--agent`, `--user`, `--thread`, `--durability` (`permanent`\|`temporary`), `--source` (`manual`\|`auto`\|`chat`), `--tag` (repeatable) | Redacts secrets, computes vector if an embedder is ready, and stores text even when embeddings fail |
-| `search [flags] <query>` | `--limit` (`10`), `--threshold` (config default `0.1`), `--project`, `--only-project`, `--agent`, `--user`, `--tag` (repeatable), `--no-rewrite` | Vector search with project boost (`+0.05` same / `-0.15` other), falling back to CJK-aware IDF lexical ranking; human output displays project badges, tags, durability, date, and rewritten query on stderr |
-| `retrieve [flags] <message>` | `--limit` (`maxRetrievedMemories`, default `5`), `--threshold` (`0.1`), `--project`, `--only-project`, `--agent`, `--user`, `--thread`, `--no-rewrite`, `--auto` | Runs search and formats hits into a turn-ready prompt context block with chronology and project labels |
+| `search [flags] <query>` | `--limit` (`10`), `--threshold` (config default `0.1`), `--project`, `--only-project`, `--agent`, `--user`, `--tag` (repeatable), `--rewrite`, `--no-rewrite` | Vector search with project boost (`+0.05` same / `-0.15` other), falling back to CJK-aware IDF lexical ranking; human output displays project badges, tags, durability, date, and rewritten query on stderr |
+| `retrieve [flags] <message>` | `--limit` (`maxRetrievedMemories`, default `5`), `--threshold` (`0.1`), `--project`, `--only-project`, `--agent`, `--user`, `--thread`, `--rewrite`, `--no-rewrite`, `--auto` | Runs search and formats hits into a turn-ready prompt context block with chronology and project labels |
 | `list [flags]` | `--limit` (`20`), `--offset` (`0`), `--project`, `--agent`, `--user`, `--thread` | Lists memories newest first; human output includes source/durability, project, agent, tags, and date |
 | `get <id>` | — | Fetches one memory by ID |
 | `update <id> <new-content>` | — | Redacts and updates content; recomputes vector or drops stale vector if embedding fails |
@@ -61,7 +61,7 @@ Command-specific flags must appear before positional arguments (standard Go `fla
 | `mcp [flags]` | `--transport` (`stdio`\|`http`), `--listen` (`127.0.0.1:23102`), `--token` | Starts the MCP JSON-RPC 2.0 server |
 | `version` / `help` | — | Prints binary version or CLI usage |
 
-Supported keys for `config set`: `listenAddr`, `reuseTeaAuth`, `memory.embeddingModel`, `memory.llmModel`, `memory.enabled`, `memory.autoRetrieve`, `memory.autoSummarize`, `memory.queryRewriting`, `memory.similarityThreshold` (`0..1`), and `memory.maxRetrievedMemories` (`1..20`). Edit `<dataDir>/config.json` directly for `memory.providers` and `memory.sleep` fields; a running daemon hot-reloads `config.json` on modification.
+Supported keys for `config set`: `listenAddr`, `reuseTeaAuth`, `memory.embeddingModel`, `memory.llmModel`, `memory.rewriteModel`, `memory.rewriteTimeoutMs` (`100..30000`), `memory.enabled`, `memory.autoRetrieve`, `memory.autoSummarize`, `memory.queryRewriting`, `memory.similarityThreshold` (`0..1`), and `memory.maxRetrievedMemories` (`1..20`). Edit `<dataDir>/config.json` directly for `memory.providers` and `memory.sleep` fields; a running daemon hot-reloads `config.json` on modification.
 
 ## Configuration (`config.json`)
 
@@ -75,7 +75,9 @@ Default location: `~/.tea-memory/config.json` (`0600`).
     "enabled": true,
     "autoRetrieve": true,
     "autoSummarize": true,
-    "queryRewriting": true,
+    "queryRewriting": false,
+    "rewriteModel": "",
+    "rewriteTimeoutMs": 3000,
     "maxRetrievedMemories": 5,
     "similarityThreshold": 0.1,
     "embeddingModel": "local:all-MiniLM-L6-v2",
@@ -98,7 +100,7 @@ Default location: `~/.tea-memory/config.json` (`0600`).
 
 ### Provider Configuration Example
 
-Set `memory.embeddingModel` and/or `memory.llmModel` in `"provider:model"` format (for example `openai:gpt-4o-mini`, `anthropic:claude-haiku`, `google:gemini-2.5-flash`, or a custom key matching `memory.providers`). Set `memory.embeddingModel` to `"disabled"` or `"none"` to run in lexical-only mode.
+Set `memory.embeddingModel`, `memory.llmModel`, and/or `memory.rewriteModel` in `"provider:model"` format (for example `openai:gpt-4o-mini`, `anthropic:claude-haiku`, `google:gemini-2.5-flash`, or a custom key matching `memory.providers`). `memory.queryRewriting` defaults to `false` so recall runs directly against local vectors with zero remote LLM latency; when enabled, `memory.rewriteModel` (falling back to `memory.llmModel` when empty, or skipped when `"disabled"`/`"none"`) runs within `memory.rewriteTimeoutMs` (default `3000`, valid `100..30000`) without affecting extraction or sleep consolidation (which always use `memory.llmModel`). Set `memory.embeddingModel` to `"disabled"` or `"none"` to run in lexical-only mode.
 
 ```json
 {
@@ -139,6 +141,8 @@ Provider resolution rules:
 | `TEA_MEMORY_REUSE_TEA_AUTH` | CLI, daemon | `1` or `true` enables opt-in read-only `~/.tea/auth.json` reuse |
 | `TEA_MEMORY_EMBEDDING_MODEL` | CLI, daemon | Overrides `memory.embeddingModel` |
 | `TEA_MEMORY_LLM_MODEL` | CLI, daemon | Overrides `memory.llmModel` |
+| `TEA_MEMORY_REWRITE_MODEL` | CLI, daemon, `tea` extension | Overrides `memory.rewriteModel` |
+| `TEA_MEMORY_REWRITE_TIMEOUT_MS` | CLI, daemon, `tea` extension | Overrides `memory.rewriteTimeoutMs` (`100..30000`) |
 | `TEA_MEMORY_REWRITE_ALWAYS` | Daemon, `--direct` | `1` bypasses the 30-minute query rewrite circuit breaker |
 | `TEA_MEMORY_MCP_TOKEN` | `mcp --transport http` | Explicit bearer token for HTTP MCP (otherwise generates `0600` `mcp.json`) |
 | `TEA_HOME` | Credential lookup | Overrides `~/.tea` when `reuseTeaAuth` is enabled |

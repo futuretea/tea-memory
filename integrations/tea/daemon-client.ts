@@ -25,6 +25,7 @@ export interface TeaMemoryExtensionOptions {
   autoRestartOnVersionMismatch?: boolean;
   standbyWhenUninitialized?: boolean;
   recallDedupTurns?: number;
+  recallTimeoutMs?: number;
 }
 
 export type DaemonMeta = { pid: number; addr: string; token: string; version?: string };
@@ -41,6 +42,7 @@ export interface SessionState {
   autoRestartOnVersionMismatch: boolean;
   standbyWhenUninitialized: boolean;
   recallDedupTurns: number;
+  recallTimeoutMs?: number;
   paused: boolean;
   sessionEpoch: number;
   upgradeAttempted: boolean;
@@ -52,6 +54,11 @@ export interface SessionState {
   notifiedIssues: Set<string>;
 }
 
+export const BASE_RECALL_TIMEOUT_MS = 2500;
+export const DEFAULT_REWRITE_TIMEOUT_MS = 3000;
+export const MIN_REWRITE_TIMEOUT_MS = 100;
+export const MAX_REWRITE_TIMEOUT_MS = 30_000;
+export const REWRITE_RECALL_HEADROOM_MS = 2000;
 export const COMMAND_TIMEOUT_MS = 10_000;
 export const UPGRADE_RESTART_TIMEOUT_MS = 25_000;
 export const POLL_TIMEOUT_MS = 5_000;
@@ -61,6 +68,7 @@ export const DAEMON_UNAVAILABLE_CMD_MSG = "tea-memory daemon is unavailable (ens
 export const STANDBY_HINT_MSG = "tea-memory is in standby (not initialized yet). Run `tea-memory init` (or `/memory add <fact>`) to activate.";
 
 const NOTICES_FILE = ".ext-notices.json";
+const MAX_CONFIG_JSON_BYTES = 65_536;
 const OPTION_KEYS = new Set([
   "env",
   "dataDir",
@@ -70,6 +78,7 @@ const OPTION_KEYS = new Set([
   "autoRestartOnVersionMismatch",
   "standbyWhenUninitialized",
   "recallDedupTurns",
+  "recallTimeoutMs",
 ]);
 
 export function normalizeExtensionOptions(envOrOpts?: NodeJS.ProcessEnv | TeaMemoryExtensionOptions): TeaMemoryExtensionOptions {
@@ -103,6 +112,68 @@ export function isMemoryInitialized(dataDir: string): boolean {
     if (fs.existsSync(path.join(dataDir, name))) return true;
   }
   return false;
+}
+
+function readMemoryConfigSection(dataDir: string): Record<string, unknown> | null {
+  const cfgPath = path.join(dataDir, "config.json");
+  try {
+    const st = fs.lstatSync(cfgPath);
+    if (!st.isFile() || st.size > MAX_CONFIG_JSON_BYTES) return null;
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { memory?: unknown };
+    if (!parsed || typeof parsed.memory !== "object" || parsed.memory === null || Array.isArray(parsed.memory)) return null;
+    return parsed.memory as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function isDisabledModelSpec(raw: string): boolean {
+  const low = raw.toLowerCase();
+  return low === "disabled" || low === "none";
+}
+
+function hasConfiguredRewriteModel(mem: Record<string, unknown>, env: NodeJS.ProcessEnv): boolean {
+  const envRewrite = env.TEA_MEMORY_REWRITE_MODEL?.trim() ?? "";
+  const cfgRewrite = typeof mem.rewriteModel === "string" ? mem.rewriteModel.trim() : "";
+  const rewriteSpec = envRewrite || cfgRewrite;
+  if (rewriteSpec) return !isDisabledModelSpec(rewriteSpec);
+  const envLLM = env.TEA_MEMORY_LLM_MODEL?.trim() ?? "";
+  const cfgLLM = typeof mem.llmModel === "string" ? mem.llmModel.trim() : "";
+  const llmSpec = envLLM || cfgLLM;
+  return Boolean(llmSpec) && !isDisabledModelSpec(llmSpec);
+}
+
+function parseRewriteTimeoutMs(mem: Record<string, unknown>, env: NodeJS.ProcessEnv): number {
+  const envRaw = env.TEA_MEMORY_REWRITE_TIMEOUT_MS?.trim() ?? "";
+  const envNum = envRaw && /^\d+$/.test(envRaw) ? Number.parseInt(envRaw, 10) : 0;
+  let val = DEFAULT_REWRITE_TIMEOUT_MS;
+  if (envNum > 0) {
+    val = envNum;
+  } else if (typeof mem.rewriteTimeoutMs === "number" && Number.isFinite(mem.rewriteTimeoutMs) && mem.rewriteTimeoutMs > 0) {
+    val = Math.floor(mem.rewriteTimeoutMs);
+  }
+  return Math.min(Math.max(val, MIN_REWRITE_TIMEOUT_MS), MAX_REWRITE_TIMEOUT_MS);
+}
+
+/**
+ * Computes the extension HTTP timeout for POST /api/memories/retrieve so that
+ * when query rewriting is enabled, a rewrite timeout still leaves sufficient
+ * headroom for the daemon's fallback vector/lexical recall to complete cleanly.
+ */
+export function resolveRecallTimeoutMs(
+  dataDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  explicitTimeoutMs?: number,
+): number {
+  if (typeof explicitTimeoutMs === "number" && Number.isFinite(explicitTimeoutMs)) {
+    const floored = Math.floor(explicitTimeoutMs);
+    if (floored > 0) return floored;
+  }
+  const mem = readMemoryConfigSection(dataDir);
+  if (!mem || mem.queryRewriting !== true || !hasConfiguredRewriteModel(mem, env)) {
+    return BASE_RECALL_TIMEOUT_MS;
+  }
+  return Math.max(BASE_RECALL_TIMEOUT_MS, parseRewriteTimeoutMs(mem, env) + REWRITE_RECALL_HEADROOM_MS);
 }
 
 function readPersistedNotices(dataDir: string): Record<string, boolean> {

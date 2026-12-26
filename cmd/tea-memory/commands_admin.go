@@ -316,6 +316,25 @@ var configSetters = map[string]func(*config.Config, string) error{
 		c.Memory.QueryRewriting = b
 		return nil
 	},
+	"memory.rewriteModel": func(c *config.Config, val string) error {
+		s := strings.TrimSpace(val)
+		if s != "" && !strings.EqualFold(s, "disabled") && !strings.EqualFold(s, "none") {
+			pid, mid, ok := strings.Cut(s, ":")
+			if !ok || strings.TrimSpace(pid) == "" || strings.TrimSpace(mid) == "" {
+				return fmt.Errorf("invalid rewriteModel %q (expected provider:model, disabled, or empty)", val)
+			}
+		}
+		c.Memory.RewriteModel = s
+		return nil
+	},
+	"memory.rewriteTimeoutMs": func(c *config.Config, val string) error {
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || n < config.MinRewriteTimeoutMs || n > config.MaxRewriteTimeoutMs {
+			return fmt.Errorf("invalid rewriteTimeoutMs %q (expected %d..%d)", val, config.MinRewriteTimeoutMs, config.MaxRewriteTimeoutMs)
+		}
+		c.Memory.RewriteTimeoutMs = n
+		return nil
+	},
 	"memory.similarityThreshold": func(c *config.Config, val string) error {
 		f, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1 {

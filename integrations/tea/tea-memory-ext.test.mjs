@@ -13,6 +13,7 @@ import registerTeaMemoryExtension, {
   resolveDataDir,
   resolveProjectId,
   resolveProjectScope,
+  resolveRecallTimeoutMs,
 } from "./tea-memory-ext.ts";
 
 function createFakePi() {
@@ -1460,6 +1461,120 @@ test("tea extension cross-turn recall dedup excludes live window IDs, expires af
     assert.equal(seen[beforeCount + 1].body.excludeIds, undefined);
   } finally {
     server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("resolveRecallTimeoutMs coordinates extension HTTP budget with rewriteTimeoutMs and prevents rewrite timeouts from breaking vector recall", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tea-mem-timeout-"));
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const writeCfg = (memoryObj) => {
+    fs.writeFileSync(path.join(dataDir, "config.json"), JSON.stringify({ memory: memoryObj }), { mode: 0o600 });
+  };
+
+  try {
+    // 1. Missing config.json -> base 2500ms.
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}), 2500);
+
+    // 2. queryRewriting=false (default) -> stays at base 2500ms even with large rewriteTimeoutMs.
+    writeCfg({ queryRewriting: false, llmModel: "openai:gpt-4o", rewriteTimeoutMs: 8000 });
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}), 2500);
+
+    // 3. queryRewriting=true with fallback llmModel + default rewriteTimeoutMs (3000) -> 3000 + 2000 = 5000ms.
+    writeCfg({ queryRewriting: true, llmModel: "openai:gpt-4o" });
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}), 5000);
+
+    // 4. queryRewriting=true with dedicated rewriteModel + custom rewriteTimeoutMs (6000) -> 8000ms.
+    writeCfg({ queryRewriting: true, rewriteModel: "google:gemini-2.5-flash", rewriteTimeoutMs: 6000 });
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}), 8000);
+
+    // 5. queryRewriting=true with rewriteModel="disabled" (even when llmModel is set) -> base 2500ms.
+    writeCfg({ queryRewriting: true, llmModel: "openai:gpt-4o", rewriteModel: "disabled", rewriteTimeoutMs: 6000 });
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}), 2500);
+
+    // 6. queryRewriting=true with no rewriteModel and no llmModel -> base 2500ms.
+    writeCfg({ queryRewriting: true, rewriteTimeoutMs: 6000 });
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}), 2500);
+
+    // 7. Env overrides TEA_MEMORY_REWRITE_MODEL and TEA_MEMORY_REWRITE_TIMEOUT_MS coordinate budget.
+    assert.equal(
+      resolveRecallTimeoutMs(dataDir, {
+        TEA_MEMORY_REWRITE_MODEL: "openai:gpt-4o-mini",
+        TEA_MEMORY_REWRITE_TIMEOUT_MS: "4500",
+      }),
+      6500,
+    );
+
+    // 8. Clamping: huge rewriteTimeoutMs clamps to 30000 (+2000 = 32000); tiny keeps base floor 2500ms;
+    // env=0 falls back to config.json; fractional explicitTimeoutMs < 1 never disables timeout.
+    writeCfg({ queryRewriting: true, rewriteModel: "openai:gpt-4o-mini", rewriteTimeoutMs: 6000 });
+    assert.equal(resolveRecallTimeoutMs(dataDir, { TEA_MEMORY_REWRITE_TIMEOUT_MS: "0" }), 8000);
+    writeCfg({ queryRewriting: true, rewriteModel: "openai:gpt-4o-mini", rewriteTimeoutMs: 90000 });
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}), 32000);
+    writeCfg({ queryRewriting: true, rewriteModel: "openai:gpt-4o-mini", rewriteTimeoutMs: 200 });
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}), 2500);
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}, 0.5), 2500);
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}, 1234), 1234);
+
+    // 9. Symlinked config.json is refused and falls back safely to base 2500ms.
+    const realCfg = path.join(root, "outside-config.json");
+    fs.writeFileSync(realCfg, JSON.stringify({ memory: { queryRewriting: true, llmModel: "openai:gpt-4o", rewriteTimeoutMs: 9000 } }));
+    fs.rmSync(path.join(dataDir, "config.json"), { force: true });
+    fs.symlinkSync(realCfg, path.join(dataDir, "config.json"));
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}), 2500);
+    fs.rmSync(path.join(dataDir, "config.json"), { force: true });
+
+    // 10. End-to-end budget coordination: daemon takes 2650ms (slow rewrite hitting 2600ms timeout + 50ms fallback vector search),
+    // which exceeds the legacy hardcoded 2500ms limit, yet succeeds cleanly under the coordinated 4600ms budget without warnings.
+    writeCfg({ queryRewriting: true, rewriteModel: "openai:slow-rewrite", rewriteTimeoutMs: 2600 });
+    assert.equal(resolveRecallTimeoutMs(dataDir, {}), 4600);
+
+    const token = "coord-timeout-token";
+    const server = http.createServer((req, res) => {
+      if (req.headers["x-tea-memory-token"] !== token) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      if (req.url === "/api/memories/retrieve") {
+        setTimeout(() => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              context: "## Relevant Memories\n1. Fallback vector recall succeeded",
+              usedMemories: [{ id: "m-fallback", content: "Fallback vector recall succeeded", score: 0.91 }],
+              byWords: false,
+            }),
+          );
+        }, 2650);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({}));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = `127.0.0.1:${server.address().port}`;
+    fs.writeFileSync(path.join(dataDir, "daemon.json"), JSON.stringify({ pid: process.pid, addr, token }), { mode: 0o600 });
+
+    try {
+      const { pi, handlers } = createFakePi();
+      registerTeaMemoryExtension(pi, { env: {}, dataDir });
+      const ctxHandler = handlers.get("context");
+      const notes = [];
+      const out = await ctxHandler(
+        { messages: [{ role: "user", content: "Test rewrite fallback budget", timestamp: 100 }] },
+        { cwd: root, ui: { notify: (msg, level) => notes.push({ msg, level }) } },
+      );
+      assert.ok(out && Array.isArray(out.messages), "coordinated timeout must preserve fallback vector recall past 2500ms");
+      assert.equal(out.messages.length, 2);
+      assert.match(out.messages[1].content, /Fallback vector recall succeeded/);
+      assert.equal(notes.length, 0, `expected zero degradation warnings on clean fallback, got ${JSON.stringify(notes)}`);
+    } finally {
+      server.close();
+    }
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

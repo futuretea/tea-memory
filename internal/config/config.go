@@ -7,14 +7,18 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	DefaultListenAddr     = "127.0.0.1:23101"
-	DefaultEmbeddingModel = "local:all-MiniLM-L6-v2"
+	DefaultListenAddr       = "127.0.0.1:23101"
+	DefaultEmbeddingModel   = "local:all-MiniLM-L6-v2"
+	DefaultRewriteTimeoutMs = 3000
+	MinRewriteTimeoutMs     = 100
+	MaxRewriteTimeoutMs     = 30000
 )
 
 // ProviderConfig defines one remote model provider for embeddings or LLM calls.
@@ -44,6 +48,8 @@ type MemoryConfig struct {
 	AutoRetrieve         bool                      `json:"autoRetrieve"`
 	AutoSummarize        bool                      `json:"autoSummarize"`
 	QueryRewriting       bool                      `json:"queryRewriting"`
+	RewriteModel         string                    `json:"rewriteModel,omitempty"`
+	RewriteTimeoutMs     int                       `json:"rewriteTimeoutMs,omitempty"`
 	MaxRetrievedMemories int                       `json:"maxRetrievedMemories"`
 	SimilarityThreshold  float64                   `json:"similarityThreshold"`
 	EmbeddingModel       string                    `json:"embeddingModel"`
@@ -71,7 +77,8 @@ func Default(dataDir string) *Config {
 			Enabled:              true,
 			AutoRetrieve:         true,
 			AutoSummarize:        true,
-			QueryRewriting:       true,
+			QueryRewriting:       false,
+			RewriteTimeoutMs:     DefaultRewriteTimeoutMs,
 			MaxRetrievedMemories: 5,
 			SimilarityThreshold:  0.1,
 			EmbeddingModel:       DefaultEmbeddingModel,
@@ -217,6 +224,14 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("TEA_MEMORY_LLM_MODEL")); v != "" {
 		cfg.Memory.LLMModel = v
 	}
+	if v := strings.TrimSpace(os.Getenv("TEA_MEMORY_REWRITE_MODEL")); v != "" {
+		cfg.Memory.RewriteModel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TEA_MEMORY_REWRITE_TIMEOUT_MS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Memory.RewriteTimeoutMs = n
+		}
+	}
 }
 
 func normalize(cfg *Config) {
@@ -225,6 +240,15 @@ func normalize(cfg *Config) {
 	}
 	if cfg.Memory.Providers == nil {
 		cfg.Memory.Providers = map[string]ProviderConfig{}
+	}
+	cfg.Memory.RewriteModel = strings.TrimSpace(cfg.Memory.RewriteModel)
+	switch {
+	case cfg.Memory.RewriteTimeoutMs <= 0:
+		cfg.Memory.RewriteTimeoutMs = DefaultRewriteTimeoutMs
+	case cfg.Memory.RewriteTimeoutMs < MinRewriteTimeoutMs:
+		cfg.Memory.RewriteTimeoutMs = MinRewriteTimeoutMs
+	case cfg.Memory.RewriteTimeoutMs > MaxRewriteTimeoutMs:
+		cfg.Memory.RewriteTimeoutMs = MaxRewriteTimeoutMs
 	}
 	if cfg.Memory.MaxRetrievedMemories <= 0 {
 		cfg.Memory.MaxRetrievedMemories = 5
@@ -364,6 +388,8 @@ func (c *Config) SanitizedMap() map[string]any {
 			"autoRetrieve":         c.Memory.AutoRetrieve,
 			"autoSummarize":        c.Memory.AutoSummarize,
 			"queryRewriting":       c.Memory.QueryRewriting,
+			"rewriteModel":         c.Memory.RewriteModel,
+			"rewriteTimeoutMs":     c.Memory.RewriteTimeoutMs,
 			"maxRetrievedMemories": c.Memory.MaxRetrievedMemories,
 			"similarityThreshold":  c.Memory.SimilarityThreshold,
 			"embeddingModel":       c.Memory.EmbeddingModel,

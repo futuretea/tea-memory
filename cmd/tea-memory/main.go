@@ -300,7 +300,7 @@ Usage:
 Commands:
   add <content>         Store a new memory (redacts secrets; falls back cleanly without embeddings)
   search <query>        Semantic vector search with automatic CJK lexical fallback
-  retrieve <message>    Retrieve and format turn prompt context with query rewrite
+  retrieve <message>    Retrieve and format turn prompt context (optional query rewrite)
   extract               Extract memories from conversation turns (with LLM dedup)
   list                  List memories newest first
   get <id>              Show a single memory by ID

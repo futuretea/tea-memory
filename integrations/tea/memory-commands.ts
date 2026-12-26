@@ -15,6 +15,7 @@ import {
   isConflictError,
   isMemoryInitialized,
   requestDaemonOnce,
+  resolveRecallTimeoutMs,
   sanitizeTerminal,
   sleepMs,
 } from "./daemon-client.ts";
@@ -128,12 +129,13 @@ async function pollSleepRun(meta: DaemonMeta, runId: string, notify: NotifyFn): 
   notify(`Sleep run ${runId} is still running in daemon; check /memory sleep status.`);
 }
 
-async function runMemorySearchCmd(restText: string, scope: ProjectScope, requireDaemon: RequireDaemonFn, notify: NotifyFn): Promise<void> {
+async function runMemorySearchCmd(state: SessionState, restText: string, scope: ProjectScope, requireDaemon: RequireDaemonFn, notify: NotifyFn): Promise<void> {
   if (!restText) return notify("Usage: /memory search <query>", "warning");
   const body: Record<string, unknown> = { query: restText, projectId: scope.projectId, limit: 8 };
   if (scope.projectAliases.length > 0) body.projectAliases = scope.projectAliases;
+  const timeoutMs = Math.max(COMMAND_TIMEOUT_MS, resolveRecallTimeoutMs(state.dataDir, state.env, state.recallTimeoutMs));
   const res = await requireDaemon<{ results?: Array<{ id: string; content: string; score: number }>; byWords?: boolean; warning?: string }>(
-    "POST", "/api/memories/search", body,
+    "POST", "/api/memories/search", body, timeoutMs,
   );
   if (!res) return;
   const items = res.results ?? [];
@@ -216,7 +218,7 @@ async function dispatchMemorySubcommand(
   requireDaemon: RequireDaemonFn, notify: NotifyFn, onUpgradeFailed: (reason: string) => void,
 ): Promise<void> {
   switch (sub) {
-    case "search": return await runMemorySearchCmd(restText, scope, requireDaemon, notify);
+    case "search": return await runMemorySearchCmd(state, restText, scope, requireDaemon, notify);
     case "add": return await runMemoryAddCmd(restText, scope, requireDaemon, notify);
     case "list": return await runMemoryListCmd(rest[0], requireDaemon, notify);
     case "last": return runMemoryLastCmd(state, notify);
