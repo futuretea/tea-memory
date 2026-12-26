@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -741,5 +742,77 @@ func TestHealthAndMetaIncludeVersion(t *testing.T) {
 	}
 	if got.Version != "0.2.0" {
 		t.Fatalf("expected meta version 0.2.0, got %q", got.Version)
+	}
+}
+
+func TestDaemonSearchRetrieveExcludeIDsAndProjectAliases(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cfg := config.Default(dir)
+	cfg.Memory.EmbeddingModel = "disabled"
+	cfg.Memory.QueryRewriting = false
+	db, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	svc := memory.NewService(db, func() *config.Config { return cfg }, nil)
+	defer svc.Close()
+
+	m1, err := svc.Create(ctx, store.CreateInput{
+		Content:   "tea-memory uses zero CGO sqlite",
+		ProjectID: "tea-memory",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := svc.Create(ctx, store.CreateInput{
+		Content:   "tea-memory runs loopback daemon with flock",
+		ProjectID: "github.com/futuretea/tea-memory",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	token := "test-token-exclude-aliases"
+	srv := &Server{Cfg: func() *config.Config { return cfg }, Svc: svc, Token: token}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	cl := &Client{BaseURL: ts.URL, Token: token, HTTP: ts.Client()}
+
+	var ret memory.RetrieveResult
+	if err := cl.DoJSON(ctx, http.MethodPost, "/api/memories/retrieve", map[string]any{
+		"message":        "tea-memory sqlite daemon",
+		"projectId":      "github.com/futuretea/tea-memory",
+		"projectAliases": []string{"tea-memory"},
+		"excludeIds":     []string{m1.Memory.ID},
+		"limit":          5,
+	}, &ret); err != nil {
+		t.Fatalf("POST /api/memories/retrieve failed: %v", err)
+	}
+	if len(ret.UsedMemories) != 1 || ret.UsedMemories[0].ID != m2.Memory.ID {
+		t.Fatalf("expected only m2 after excluding m1, got %+v", ret.UsedMemories)
+	}
+	if strings.Contains(ret.Context, "from another project") {
+		t.Fatalf("unexpected other-project label: %s", ret.Context)
+	}
+
+	var sr memory.SearchResult
+	if err := cl.DoJSON(ctx, http.MethodPost, "/api/memories/search", map[string]any{
+		"query":          "tea-memory",
+		"projectId":      "github.com/futuretea/tea-memory",
+		"projectAliases": []string{"tea-memory"},
+		"limit":          5,
+	}, &sr); err != nil {
+		t.Fatalf("POST /api/memories/search failed: %v", err)
+	}
+	if len(sr.Results) != 2 {
+		t.Fatalf("expected 2 results across canonical+alias, got %+v", sr.Results)
+	}
+	for _, r := range sr.Results {
+		if r.ProjectSame == nil || !*r.ProjectSame {
+			t.Fatalf("expected ProjectSame=true for %s (%s), got %+v", r.ID, r.ProjectID, r.ProjectSame)
+		}
 	}
 }

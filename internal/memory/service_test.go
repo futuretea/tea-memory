@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -479,5 +480,240 @@ func TestRebuildConcurrentMixedErrorTypesNeverPanics(t *testing.T) {
 	stats, err := db.GetStats(ctx)
 	if err != nil || stats.WithVectors != 4 {
 		t.Fatalf("expected existing 4 vectors preserved after failed rebuild, got stats=%+v err=%v", stats, err)
+	}
+}
+
+func TestSearchAndRetrieveExcludeIDs(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	cfg := config.Default(t.TempDir())
+	cfg.Memory.QueryRewriting = false
+
+	emb := &fakeEmbedder{
+		provider: &embeddings.Provider{Type: "local", Model: "dim2"},
+		vecFn: func(text string) ([]float32, error) {
+			switch {
+			case strings.Contains(text, "alpha"):
+				return []float32{1.0, 0.0}, nil
+			case strings.Contains(text, "beta"):
+				return []float32{0.9, 0.435}, nil
+			default:
+				return []float32{0.8, 0.6}, nil
+			}
+		},
+	}
+	svc := NewService(db, func() *config.Config { return cfg }, emb)
+	defer svc.Close()
+
+	m1, err := svc.Create(ctx, store.CreateInput{Content: "alpha Go CLI preference"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := svc.Create(ctx, store.CreateInput{Content: "beta Go CLI testing rule"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m3, err := svc.Create(ctx, store.CreateInput{Content: "gamma Go CLI build tip"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Vector retrieve excluding m1 backfills m2 and m3 up to limit=2 and does not bump m1 accessCount.
+	ret, err := svc.Retrieve(ctx, RetrieveRequest{
+		Message:    "alpha Go CLI",
+		Limit:      2,
+		ExcludeIDs: []string{" ", m1.Memory.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ret.UsedMemories) != 2 {
+		t.Fatalf("expected 2 backfilled memories, got %+v", ret.UsedMemories)
+	}
+	for _, u := range ret.UsedMemories {
+		if u.ID == m1.Memory.ID {
+			t.Fatalf("excluded memory %s returned in Retrieve", m1.Memory.ID)
+		}
+	}
+	if strings.Contains(ret.Context, "alpha Go CLI preference") {
+		t.Fatalf("excluded memory leaked into formatted context: %s", ret.Context)
+	}
+	gotM1, err := svc.Get(ctx, m1.Memory.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotM1.Metadata.AccessCount != 0 {
+		t.Fatalf("excluded memory accessCount should stay 0, got %d", gotM1.Metadata.AccessCount)
+	}
+
+	// Excluding all matching IDs yields empty Context and UsedMemories.
+	emptyRet, err := svc.Retrieve(ctx, RetrieveRequest{
+		Message:    "alpha Go CLI",
+		Limit:      5,
+		ExcludeIDs: []string{m1.Memory.ID, m2.Memory.ID, m3.Memory.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyRet.Context != "" || len(emptyRet.UsedMemories) != 0 {
+		t.Fatalf("expected empty result when all hits excluded, got %+v", emptyRet)
+	}
+
+	// Lexical fallback mode also honors ExcludeIDs and backfills fresh hits.
+	lexSvc := NewService(db, func() *config.Config { return cfg }, nil)
+	defer lexSvc.Close()
+	lexRes, err := lexSvc.Search(ctx, SearchRequest{
+		Query:      "Go CLI",
+		Limit:      2,
+		ExcludeIDs: []string{m1.Memory.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !lexRes.ByWords || len(lexRes.Results) != 2 {
+		t.Fatalf("expected 2 lexical results after excluding m1, got byWords=%v results=%+v", lexRes.ByWords, lexRes.Results)
+	}
+	for _, r := range lexRes.Results {
+		if r.ID == m1.Memory.ID {
+			t.Fatalf("excluded memory %s returned in lexical search", m1.Memory.ID)
+		}
+	}
+
+	// Over-fetch compensation: excluding >40 vector hits still backfills fresh candidates cleanly.
+	bulkDB := openTestDB(t)
+	bulkSvc := NewService(bulkDB, func() *config.Config { return cfg }, &fakeEmbedder{
+		provider: &embeddings.Provider{Type: "local", Model: "dim2"},
+		vecFn:    func(string) ([]float32, error) { return []float32{1, 0}, nil },
+	})
+	defer bulkSvc.Close()
+	excluded42 := make([]string, 0, 42)
+	for i := range 45 {
+		cr, cerr := bulkSvc.Create(ctx, store.CreateInput{Content: fmt.Sprintf("bulk memory item %02d", i)})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		if i < 42 {
+			excluded42 = append(excluded42, cr.Memory.ID)
+		}
+	}
+	bulkRes, err := bulkSvc.Search(ctx, SearchRequest{
+		Query:      "bulk memory",
+		Limit:      3,
+		ExcludeIDs: excluded42,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bulkRes.Results) != 3 {
+		t.Fatalf("expected 3 remaining candidates after excluding 42/45 hits, got %d", len(bulkRes.Results))
+	}
+}
+
+func TestSearchAndRetrieveProjectAliases(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	cfg := config.Default(t.TempDir())
+	cfg.Memory.QueryRewriting = false
+
+	emb := &fakeEmbedder{
+		provider: &embeddings.Provider{Type: "local", Model: "dim2"},
+		vecFn:    func(string) ([]float32, error) { return []float32{1, 0}, nil },
+	}
+	svc := NewService(db, func() *config.Config { return cfg }, emb)
+	defer svc.Close()
+
+	legacy, err := svc.Create(ctx, store.CreateInput{
+		Content:   "Legacy project rule: run make ci",
+		ProjectID: "Tea-Memory",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := svc.Create(ctx, store.CreateInput{
+		Content:   "Canonical project rule: zero CGO",
+		ProjectID: "github.com/futuretea/tea-memory",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := svc.Create(ctx, store.CreateInput{
+		Content:   "Other repo rule: use Python",
+		ProjectID: "github.com/futuretea/other-repo",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.Search(ctx, SearchRequest{
+		Query:          "project rule",
+		Limit:          10,
+		ProjectID:      "github.com/futuretea/tea-memory",
+		ProjectAliases: []string{"tea-memory"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Results) != 3 {
+		t.Fatalf("expected 3 results, got %d", len(res.Results))
+	}
+	// Canonical and legacy alias must outrank the penalized other project and both have ProjectSame=true.
+	if res.Results[2].ID != other.Memory.ID || res.Results[2].ProjectSame == nil || *res.Results[2].ProjectSame {
+		t.Fatalf("expected other repo ranked last with ProjectSame=false, got %+v", res.Results[2])
+	}
+	seenTop := map[string]bool{}
+	for _, r := range res.Results[:2] {
+		seenTop[r.ID] = true
+		if r.ProjectSame == nil || !*r.ProjectSame {
+			t.Fatalf("expected ProjectSame=true for %s (%s), got %+v", r.ID, r.ProjectID, r.ProjectSame)
+		}
+	}
+	if !seenTop[legacy.Memory.ID] || !seenTop[canonical.Memory.ID] {
+		t.Fatalf("expected both legacy and canonical in top 2, got %+v", seenTop)
+	}
+
+	// Formatted context must label legacy alias as (this project) with zero "from another project" warning when only current matches.
+	ret, err := svc.Retrieve(ctx, RetrieveRequest{
+		Message:        "project rule",
+		Limit:          2,
+		ProjectID:      "github.com/futuretea/tea-memory",
+		ProjectAliases: []string{"tea-memory"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(ret.Context, "from another project") {
+		t.Fatalf("legacy alias must not be labeled as another project:\n%s", ret.Context)
+	}
+	if !strings.Contains(ret.Context, "(this project)") {
+		t.Fatalf("expected (this project) label in formatted context:\n%s", ret.Context)
+	}
+
+	// OnlyProject matching ProjectID includes aliases; distinct OnlyProject MUST NOT be widened by ProjectAliases.
+	sameOnly, err := svc.Search(ctx, SearchRequest{
+		Query:          "project rule",
+		Limit:          10,
+		ProjectID:      "github.com/futuretea/tea-memory",
+		OnlyProject:    "github.com/futuretea/tea-memory",
+		ProjectAliases: []string{"tea-memory"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sameOnly.Results) != 2 {
+		t.Fatalf("expected OnlyProject matching ProjectID to return canonical+alias (2), got %d", len(sameOnly.Results))
+	}
+
+	diffOnly, err := svc.Search(ctx, SearchRequest{
+		Query:          "project rule",
+		Limit:          10,
+		ProjectID:      "github.com/futuretea/tea-memory",
+		OnlyProject:    "github.com/futuretea/other-repo",
+		ProjectAliases: []string{"tea-memory"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffOnly.Results) != 1 || diffOnly.Results[0].ID != other.Memory.ID {
+		t.Fatalf("distinct OnlyProject must not be widened by ProjectAliases, got %+v", diffOnly.Results)
 	}
 }

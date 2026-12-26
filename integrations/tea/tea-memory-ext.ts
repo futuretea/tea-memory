@@ -13,32 +13,17 @@
  *   never invokes shell=true and never logs tokens.
  */
 
-import fs from "node:fs";
-import path from "node:path";
-
 import {
-  DaemonRequestError,
-  callDaemon,
-  clearPersistedNotice,
-  hasPersistedNotice,
-  isMemoryInitialized,
-  isOlderDaemonVersion,
-  markPersistedNotice,
-  normalizeExtensionOptions,
-  resolveDataDir,
-  sanitizeTerminal,
+  DaemonRequestError, callDaemon, clearPersistedNotice, hasPersistedNotice, isMemoryInitialized,
+  isOlderDaemonVersion, markPersistedNotice, normalizeExtensionOptions, resolveDataDir, sanitizeTerminal,
 } from "./daemon-client.ts";
-import type {
-  ExtensionContextLike,
-  PinnedRecall,
-  RecalledMemory,
-  SessionState,
-  TeaMemoryExtensionOptions,
-} from "./daemon-client.ts";
+import type { ExtensionContextLike, PinnedRecall, RecalledMemory, SessionState, TeaMemoryExtensionOptions } from "./daemon-client.ts";
 import { MEMORY_SUBCOMMANDS, handleMemoryCommand } from "./memory-commands.ts";
+import { normalizeGitRemoteUrl, resolveProjectId, resolveProjectScope } from "./project-id.ts";
+import type { ProjectScope } from "./project-id.ts";
 
-export { isMemoryInitialized, isOlderDaemonVersion, normalizeExtensionOptions, resolveDataDir };
-export type { ExtensionContextLike, PinnedRecall, TeaMemoryExtensionOptions };
+export { isMemoryInitialized, isOlderDaemonVersion, normalizeExtensionOptions, normalizeGitRemoteUrl, resolveDataDir, resolveProjectId, resolveProjectScope };
+export type { ExtensionContextLike, PinnedRecall, ProjectScope, TeaMemoryExtensionOptions };
 
 export interface ContextMessageLike {
   role?: string;
@@ -75,42 +60,9 @@ interface RetrieveResponse {
 
 const RECALL_TIMEOUT_MS = 2500;
 const EXTRACT_TIMEOUT_MS = 30_000;
+const DEFAULT_RECALL_DEDUP_TURNS = 5;
 const TRANSIENT_BACKFILL_WARNING = "vectors are being backfilled in the background";
 const DAEMON_UNAVAILABLE_HINT = "tea-memory: daemon is unavailable; recall/extraction skipped. Run `tea-memory doctor` to diagnose.";
-
-function resolveGitProjectName(dir: string): string | null {
-  const gitPath = path.join(dir, ".git");
-  let stat: fs.Stats;
-  try { stat = fs.statSync(gitPath); } catch { return null; }
-  if (!stat.isFile() || stat.size > 8192) return path.basename(dir);
-  try {
-    const m = /^\s*gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(gitPath, "utf8"));
-    if (!m) return path.basename(dir);
-    const gitDir = path.resolve(dir, m[1].trim());
-    const commonPath = path.join(gitDir, "commondir");
-    const commonRaw = fs.statSync(commonPath).size <= 8192 ? fs.readFileSync(commonPath, "utf8").trim() : "";
-    const commonDir = commonRaw ? path.resolve(gitDir, commonRaw) : "";
-    const base = commonDir ? path.basename(commonDir) : "";
-    if (base === ".git") return path.basename(path.dirname(commonDir)) || path.basename(dir);
-    if (base.endsWith(".git") && base.length > 4) return base.slice(0, -4);
-    return path.basename(dir);
-  } catch {
-    return path.basename(dir);
-  }
-}
-
-export function resolveProjectId(cwd?: string): string {
-  if (!cwd) return "";
-  let dir = path.resolve(cwd);
-  for (let depth = 0; depth < 12; depth += 1) {
-    const name = resolveGitProjectName(dir);
-    if (name !== null) return name;
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return path.basename(path.resolve(cwd));
-}
 
 export function extractText(content: unknown): string {
   if (typeof content === "string") return content.trim();
@@ -230,13 +182,42 @@ function replayPinned(filtered: ContextMessageLike[], pinned: Map<string, Pinned
   return replayed ? { messages: replayed } : undefined;
 }
 
+function collectRecentRecalledIds(
+  filtered: ContextMessageLike[],
+  activeUserIdx: number,
+  pinned: Map<string, PinnedRecall>,
+  windowTurns: number,
+): string[] {
+  if (windowTurns <= 0 || pinned.size === 0) return [];
+  const excluded = new Set<string>();
+  let seenUserTurns = 0;
+  for (let i = activeUserIdx - 1; i >= 0 && seenUserTurns < windowTurns; i -= 1) {
+    const m = filtered[i];
+    if (m?.role !== "user") continue;
+    seenUserTurns += 1;
+    const hit = pinned.get(turnPinKey(i, m, extractText(m.content)));
+    if (!hit) continue;
+    for (const id of hit.memoryIds) {
+      if (id) excluded.add(id);
+    }
+  }
+  return Array.from(excluded);
+}
+
 async function fetchAndPinRecall(
-  state: SessionState, ctx: ExtensionContextLike, text: string, projectId: string, pinKey: string, recallKey: string, epoch: number,
+  state: SessionState, ctx: ExtensionContextLike, text: string, scope: ProjectScope, excludeIds: string[], pinKey: string, recallKey: string, epoch: number,
 ): Promise<void> {
+  const payload: Record<string, unknown> = {
+    message: text,
+    projectId: scope.projectId,
+    agentId: "tea",
+    auto: true,
+  };
+  if (scope.projectAliases.length > 0) payload.projectAliases = scope.projectAliases;
+  if (excludeIds.length > 0) payload.excludeIds = excludeIds;
   try {
     const res = await callDaemon<RetrieveResponse>(
-      state, "POST", "/api/memories/retrieve",
-      { message: text, projectId, agentId: "tea", auto: true }, RECALL_TIMEOUT_MS, notifyUpgradeFailed(state, ctx),
+      state, "POST", "/api/memories/retrieve", payload, RECALL_TIMEOUT_MS, notifyUpgradeFailed(state, ctx),
     );
     if (state.sessionEpoch !== epoch) return;
     if (!res) {
@@ -246,11 +227,16 @@ async function fetchAndPinRecall(
     }
     handleRecallDiagnostics(state, ctx, res);
     const recallText = typeof res.context === "string" ? res.context.trim() : "";
+    const used = Array.isArray(res.usedMemories) ? res.usedMemories : [];
     state.lastRecallKey = recallKey;
-    state.lastRecalled = Array.isArray(res.usedMemories) ? res.usedMemories : [];
+    state.lastRecalled = used;
     state.lastRecallByWords = Boolean(res.byWords);
-    if (recallText) state.pinnedRecalls.set(pinKey, { content: recallText, timestamp: Date.now() });
-    else state.pinnedRecalls.delete(pinKey);
+    if (recallText) {
+      const memoryIds = used.map((m) => m?.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+      state.pinnedRecalls.set(pinKey, { content: recallText, timestamp: Date.now(), memoryIds });
+    } else {
+      state.pinnedRecalls.delete(pinKey);
+    }
   } catch {
     if (state.sessionEpoch !== epoch) return;
     clearRecallState(state);
@@ -269,16 +255,17 @@ async function handleContextRecall(state: SessionState, event: Record<string, un
   const userTurn = findActiveUserTurn(filtered);
   if (!userTurn) return replayPinned(filtered, state.pinnedRecalls);
 
-  const projectId = resolveProjectId(ctx?.cwd);
+  const scope = resolveProjectScope(ctx?.cwd);
   const pinKey = turnPinKey(userTurn.idx, userTurn.msg, userTurn.text);
-  const recallKey = `${projectId}\0${pinKey}`;
+  const recallKey = `${scope.projectId}\0${scope.projectAliases.join("\0")}\0${pinKey}`;
   if (state.paused) {
     if (recallKey !== state.lastRecallKey) clearRecallState(state);
     return replayPinned(filtered, state.pinnedRecalls);
   }
   const epoch = state.sessionEpoch;
   if (recallKey !== state.lastRecallKey) {
-    await fetchAndPinRecall(state, ctx, userTurn.text, projectId, pinKey, recallKey, epoch);
+    const excludeIds = collectRecentRecalledIds(filtered, userTurn.idx, state.pinnedRecalls, state.recallDedupTurns);
+    await fetchAndPinRecall(state, ctx, userTurn.text, scope, excludeIds, pinKey, recallKey, epoch);
   }
   if (state.sessionEpoch !== epoch) return undefined;
   return replayPinned(filtered, state.pinnedRecalls);
@@ -316,10 +303,19 @@ function handleAgentEndExtract(state: SessionState, event: Record<string, unknow
   const turnMsgs = buildExtractMessages(rawMessages, tz);
   if (turnMsgs.length < 2) return;
 
+  const scope = resolveProjectScope(ctx?.cwd);
+  const extractBody: Record<string, unknown> = {
+    messages: turnMsgs,
+    projectId: scope.projectId,
+    agentId: "tea",
+    timeZone: tz,
+    auto: true,
+  };
+  if (scope.projectAliases.length > 0) extractBody.projectAliases = scope.projectAliases;
+
   const epoch = state.sessionEpoch;
   void callDaemon<ExtractResponse>(
-    state, "POST", "/api/memories/extract",
-    { messages: turnMsgs, projectId: resolveProjectId(ctx?.cwd), agentId: "tea", timeZone: tz, auto: true }, EXTRACT_TIMEOUT_MS, notifyUpgradeFailed(state, ctx),
+    state, "POST", "/api/memories/extract", extractBody, EXTRACT_TIMEOUT_MS, notifyUpgradeFailed(state, ctx),
   ).then((res) => {
     if (state.sessionEpoch !== epoch) return;
     handleExtractOutcome(state, ctx, res);
@@ -337,6 +333,9 @@ export function registerTeaMemoryExtension(pi: ExtensionAPILike, envOrOpts?: Nod
   const opts = normalizeExtensionOptions(envOrOpts);
   if (opts.enabled === false) return;
   const env = opts.env ?? process.env;
+  const recallDedupTurns = typeof opts.recallDedupTurns === "number" && Number.isFinite(opts.recallDedupTurns)
+    ? Math.max(0, Math.floor(opts.recallDedupTurns))
+    : DEFAULT_RECALL_DEDUP_TURNS;
   const state: SessionState = {
     dataDir: opts.dataDir?.trim() || resolveDataDir(env),
     env,
@@ -344,6 +343,7 @@ export function registerTeaMemoryExtension(pi: ExtensionAPILike, envOrOpts?: Nod
     expectedVersion: opts.expectedVersion?.trim() || "",
     autoRestartOnVersionMismatch: opts.autoRestartOnVersionMismatch ?? true,
     standbyWhenUninitialized: opts.standbyWhenUninitialized ?? false,
+    recallDedupTurns,
     paused: false,
     sessionEpoch: 0,
     upgradeAttempted: false,
@@ -379,7 +379,7 @@ export function registerTeaMemoryExtension(pi: ExtensionAPILike, envOrOpts?: Nod
       const matched = MEMORY_SUBCOMMANDS.filter((c) => c.value.startsWith(needle));
       return matched.length > 0 ? matched : null;
     },
-    handler: (args, ctx) => handleMemoryCommand(state, args, resolveProjectId(ctx?.cwd), ctx, notifyUpgradeFailed(state, ctx)),
+    handler: (args, ctx) => handleMemoryCommand(state, args, resolveProjectScope(ctx?.cwd), ctx, notifyUpgradeFailed(state, ctx)),
   });
 }
 

@@ -18,17 +18,19 @@ const (
 
 // SearchRequest defines semantic/lexical search parameters and scope filters.
 type SearchRequest struct {
-	Query        string   `json:"query"`
-	Limit        int      `json:"limit,omitempty"`
-	Threshold    float64  `json:"threshold,omitempty"`
-	ThreadID     string   `json:"threadId,omitempty"`
-	UserIDs      []string `json:"userIds,omitempty"`
-	AgentID      string   `json:"agentId,omitempty"`
-	ProjectID    string   `json:"projectId,omitempty"`
-	OnlyProject  string   `json:"onlyProject,omitempty"`
-	Tags         []string `json:"tags,omitempty"`
-	RecordAccess *bool    `json:"recordAccess,omitempty"`
-	RewriteQuery *bool    `json:"rewriteQuery,omitempty"`
+	Query          string   `json:"query"`
+	Limit          int      `json:"limit,omitempty"`
+	Threshold      float64  `json:"threshold,omitempty"`
+	ThreadID       string   `json:"threadId,omitempty"`
+	UserIDs        []string `json:"userIds,omitempty"`
+	AgentID        string   `json:"agentId,omitempty"`
+	ProjectID      string   `json:"projectId,omitempty"`
+	ProjectAliases []string `json:"projectAliases,omitempty"`
+	OnlyProject    string   `json:"onlyProject,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
+	ExcludeIDs     []string `json:"excludeIds,omitempty"`
+	RecordAccess   *bool    `json:"recordAccess,omitempty"`
+	RewriteQuery   *bool    `json:"rewriteQuery,omitempty"`
 }
 
 // SearchResult returns ranked memories and degradation diagnostics.
@@ -117,9 +119,10 @@ func (s *Service) embedSearchQuery(ctx context.Context, p *embeddings.Provider, 
 }
 
 func (s *Service) searchWithVectors(ctx context.Context, q, rewritten string, qVec []float32, req SearchRequest, threshold float64, limit int) (*SearchResult, error) {
+	excludeCnt := len(buildExcludeSet(req.ExcludeIDs))
 	fetch := limit
 	if hasSearchFilters(req) {
-		fetch = max(limit*4, 40)
+		fetch = max(limit*4, 40) + min(excludeCnt, 500)
 	}
 	lexHits := s.lexicalHits(ctx, q)
 	hits, err := s.cache.searchHybrid(ctx, s.DB.SQL(), qVec, lexHits, hybridLexWeight, threshold, fetch)
@@ -143,7 +146,62 @@ func (s *Service) searchWithVectors(ctx context.Context, q, rewritten string, qV
 }
 
 func hasSearchFilters(req SearchRequest) bool {
-	return req.AgentID != "" || req.ProjectID != "" || req.OnlyProject != "" || len(req.UserIDs) > 0 || len(req.Tags) > 0 || req.ThreadID != ""
+	return req.AgentID != "" || hasProjectScope(req.ProjectID, req.ProjectAliases) || req.OnlyProject != "" ||
+		len(req.UserIDs) > 0 || len(req.Tags) > 0 || req.ThreadID != "" || len(req.ExcludeIDs) > 0
+}
+
+func hasProjectScope(projectID string, aliases []string) bool {
+	if strings.TrimSpace(projectID) != "" {
+		return true
+	}
+	for _, a := range aliases {
+		if strings.TrimSpace(a) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesProject(memProject, projectID string, aliases []string) bool {
+	memProject = strings.TrimSpace(memProject)
+	if memProject == "" {
+		return false
+	}
+	if p := strings.TrimSpace(projectID); p != "" && strings.EqualFold(memProject, p) {
+		return true
+	}
+	for _, a := range aliases {
+		if s := strings.TrimSpace(a); s != "" && strings.EqualFold(memProject, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildExcludeSet(ids []string) map[string]struct{} {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if s := strings.TrimSpace(id); s != "" {
+			out[s] = struct{}{}
+		}
+	}
+	return out
+}
+
+func collectCandidateIDs(hits []scoredID, excludeSet map[string]struct{}) ([]string, map[string]float64) {
+	scores := make(map[string]float64, len(hits))
+	ids := make([]string, 0, len(hits))
+	for _, h := range hits {
+		if _, excluded := excludeSet[h.id]; excluded {
+			continue
+		}
+		ids = append(ids, h.id)
+		scores[h.id] = h.score
+	}
+	return ids, scores
 }
 
 func (s *Service) shouldRewrite(req SearchRequest) bool {
@@ -217,11 +275,9 @@ func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req Searc
 	if len(hits) == 0 {
 		return []store.ScoredMemory{}, nil
 	}
-	scores := make(map[string]float64, len(hits))
-	ids := make([]string, len(hits))
-	for i, h := range hits {
-		ids[i] = h.id
-		scores[h.id] = h.score
+	ids, scores := collectCandidateIDs(hits, buildExcludeSet(req.ExcludeIDs))
+	if len(ids) == 0 {
+		return []store.ScoredMemory{}, nil
 	}
 	mems, err := s.DB.GetMemoriesByIDs(ctx, ids)
 	if err != nil {
@@ -231,6 +287,7 @@ func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req Searc
 		sm   store.ScoredMemory
 		rank float64
 	}
+	scoped := hasProjectScope(req.ProjectID, req.ProjectAliases)
 	items := make([]rankedItem, 0, len(mems))
 	for _, m := range mems {
 		if !matchesFilter(m, req) {
@@ -239,8 +296,8 @@ func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req Searc
 		score := scores[m.ID]
 		rank := score
 		var same *bool
-		if req.ProjectID != "" && m.ProjectID != "" {
-			isSame := m.ProjectID == req.ProjectID
+		if scoped && m.ProjectID != "" {
+			isSame := matchesProject(m.ProjectID, req.ProjectID, req.ProjectAliases)
 			same = &isSame
 			if isSame {
 				rank += sameProjectBoost
@@ -278,6 +335,17 @@ func (s *Service) hydrateAndRank(ctx context.Context, hits []scoredID, req Searc
 	return out, nil
 }
 
+func matchesOnlyProject(memProject string, req SearchRequest) bool {
+	if req.OnlyProject == "" {
+		return true
+	}
+	var aliases []string
+	if req.ProjectID == "" || strings.EqualFold(req.OnlyProject, req.ProjectID) {
+		aliases = req.ProjectAliases
+	}
+	return matchesProject(memProject, req.OnlyProject, aliases)
+}
+
 func matchesFilter(m store.Memory, req SearchRequest) bool {
 	if req.ThreadID != "" && m.ThreadID != req.ThreadID {
 		return false
@@ -288,7 +356,7 @@ func matchesFilter(m store.Memory, req SearchRequest) bool {
 	if req.AgentID != "" && m.AgentID != req.AgentID {
 		return false
 	}
-	if req.OnlyProject != "" && !strings.EqualFold(m.ProjectID, req.OnlyProject) {
+	if !matchesOnlyProject(m.ProjectID, req) {
 		return false
 	}
 	if len(req.Tags) > 0 {

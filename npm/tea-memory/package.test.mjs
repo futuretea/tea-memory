@@ -89,12 +89,15 @@ exit 1
       assert.equal(mainPkg.optionalDependencies[t.pkg], "0.2.0");
     }
     assert.ok(fs.existsSync(path.join(mainDir, "index.d.ts")));
+    assert.ok(fs.existsSync(path.join(mainDir, "ext", "project-id.mjs")));
     assert.ok(fs.existsSync(path.join(mainDir, "ext", "tea-memory-ext.mjs")));
 
     // 2. Direct ESM import from inside node_modules/ must succeed in Node without type-stripping errors.
     const mod = await import(`${pathToFileURL(path.join(mainDir, "index.mjs")).href}?t=${Date.now()}`);
     assert.equal(mod.PACKAGE_VERSION, "0.2.0");
     assert.equal(mod.SUPPORTED_TARGETS.length, 4);
+    assert.equal(mod.normalizeGitRemoteUrl("git@github.com:FutureTea/tea-memory.git"), "github.com/futuretea/tea-memory");
+    assert.deepEqual(mod.resolveProjectScope(tmpRoot), { projectId: path.basename(tmpRoot), projectAliases: [] });
 
     // 3. Binary resolution: platform match, TEA_MEMORY_BIN override, and unsupported platform fallback.
     const currentId = `${process.platform}-${process.arch}`;

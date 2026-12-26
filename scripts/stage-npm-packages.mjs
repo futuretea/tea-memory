@@ -26,7 +26,7 @@ export const ALL_TARGETS = Object.freeze([
   { id: "linux-arm64", os: "linux", cpu: "arm64", pkg: "@futuretea/tea-memory-linux-arm64" },
 ]);
 
-const EXT_SOURCE_FILES = ["daemon-client.ts", "memory-commands.ts", "tea-memory-ext.ts"];
+const EXT_SOURCE_FILES = ["daemon-client.ts", "project-id.ts", "memory-commands.ts", "tea-memory-ext.ts"];
 
 function parseArgs(argv) {
   const opts = { version: "", binDir: "", outDir: "", targets: "" };
@@ -102,7 +102,7 @@ function compileExtensionToMjs(extOutDir) {
   for (const file of EXT_SOURCE_FILES) {
     const src = fs.readFileSync(path.join(REPO_ROOT, "integrations", "tea", file), "utf8");
     const stripped = stripTypeScriptTypes(src, { mode: "strip" });
-    const rewritten = stripped.replace(/(from\s+["']\.\/(?:daemon-client|memory-commands|tea-memory-ext))\.ts(["'])/g, "$1.mjs$2");
+    const rewritten = stripped.replace(/(from\s+["']\.\/(?:daemon-client|project-id|memory-commands|tea-memory-ext))\.ts(["'])/g, "$1.mjs$2");
     fs.writeFileSync(path.join(extOutDir, file.replace(/\.ts$/, ".mjs")), rewritten, "utf8");
   }
 }

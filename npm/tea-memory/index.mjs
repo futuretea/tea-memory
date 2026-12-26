@@ -13,9 +13,11 @@ import {
   isMemoryInitialized,
   isOlderDaemonVersion,
   normalizeExtensionOptions,
+  normalizeGitRemoteUrl,
   registerTeaMemoryExtension as registerBaseExtension,
   resolveDataDir,
   resolveProjectId,
+  resolveProjectScope,
 } from "./ext/tea-memory-ext.mjs";
 
 const requireFromHere = createRequire(import.meta.url);
@@ -30,7 +32,15 @@ export const SUPPORTED_TARGETS = Object.freeze([
   Object.freeze({ os: "linux", cpu: "arm64", pkg: "@futuretea/tea-memory-linux-arm64", goos: "linux", goarch: "arm64" }),
 ]);
 
-export { extractText, isMemoryInitialized, isOlderDaemonVersion, resolveDataDir, resolveProjectId };
+export {
+  extractText,
+  isMemoryInitialized,
+  isOlderDaemonVersion,
+  normalizeGitRemoteUrl,
+  resolveDataDir,
+  resolveProjectId,
+  resolveProjectScope,
+};
 
 function defaultResolvePkg(specifier) {
   return requireFromHere.resolve(specifier);

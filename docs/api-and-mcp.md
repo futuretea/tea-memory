@@ -49,9 +49,9 @@ The daemon binds exclusively to loopback addresses (`127.0.0.1`, `::1`, or `loca
 
 | Method & Path | Request Body | Response |
 |---------------|--------------|----------|
-| `POST /api/memories/search` | `{query, limit?, threshold?, projectId?, onlyProject?, agentId?, userIds?, threadId?, tags?, recordAccess?, rewriteQuery?}` | `200` `{results, originalQuery, rewrittenQuery?, byWords, noEmbeddingModel?, warning?}` |
-| `POST /api/memories/retrieve` | `{message, limit?, threshold?, projectId?, onlyProject?, agentId?, userIds?, threadId?, rewriteQuery?, auto?}` | `200` `{context, usedMemories, originalQuery, rewrittenQuery?, byWords, noEmbeddingModel?, warning?, skipped?}` |
-| `POST /api/memories/extract` | `{messages: [{role, id?, content, sentAt?, timeZone?, summary?}], projectId?, agentId?, userId?, threadId?, messageId?, timeZone?, auto?}` | `200` `{created, deleted, usedModel?, language?, skipped?}` |
+| `POST /api/memories/search` | `{query, limit?, threshold?, projectId?, projectAliases?, onlyProject?, agentId?, userIds?, threadId?, tags?, excludeIds?, recordAccess?, rewriteQuery?}` | `200` `{results, originalQuery, rewrittenQuery?, byWords, noEmbeddingModel?, warning?}` |
+| `POST /api/memories/retrieve` | `{message, limit?, threshold?, projectId?, projectAliases?, onlyProject?, agentId?, userIds?, threadId?, excludeIds?, rewriteQuery?, auto?}` | `200` `{context, usedMemories, originalQuery, rewrittenQuery?, byWords, noEmbeddingModel?, warning?, skipped?}` |
+| `POST /api/memories/extract` | `{messages: [{role, id?, content, sentAt?, timeZone?, summary?}], projectId?, projectAliases?, agentId?, userId?, threadId?, messageId?, timeZone?, auto?}` | `200` `{created, deleted, usedModel?, language?, skipped?}` |
 
 Example `POST /api/memories/retrieve` request:
 

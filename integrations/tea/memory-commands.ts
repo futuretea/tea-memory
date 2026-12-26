@@ -25,6 +25,7 @@ import type {
   RequireDaemonFn,
   SessionState,
 } from "./daemon-client.ts";
+import type { ProjectScope } from "./project-id.ts";
 
 interface SleepRun {
   id: string;
@@ -127,10 +128,12 @@ async function pollSleepRun(meta: DaemonMeta, runId: string, notify: NotifyFn): 
   notify(`Sleep run ${runId} is still running in daemon; check /memory sleep status.`);
 }
 
-async function runMemorySearchCmd(restText: string, projectId: string, requireDaemon: RequireDaemonFn, notify: NotifyFn): Promise<void> {
+async function runMemorySearchCmd(restText: string, scope: ProjectScope, requireDaemon: RequireDaemonFn, notify: NotifyFn): Promise<void> {
   if (!restText) return notify("Usage: /memory search <query>", "warning");
+  const body: Record<string, unknown> = { query: restText, projectId: scope.projectId, limit: 8 };
+  if (scope.projectAliases.length > 0) body.projectAliases = scope.projectAliases;
   const res = await requireDaemon<{ results?: Array<{ id: string; content: string; score: number }>; byWords?: boolean; warning?: string }>(
-    "POST", "/api/memories/search", { query: restText, projectId, limit: 8 },
+    "POST", "/api/memories/search", body,
   );
   if (!res) return;
   const items = res.results ?? [];
@@ -139,10 +142,10 @@ async function runMemorySearchCmd(restText: string, projectId: string, requireDa
   notify(items.map((m, i) => `${i + 1}. [${mode} ${m.score.toFixed(2)}] (${m.id}) ${m.content}`).join("\n"));
 }
 
-async function runMemoryAddCmd(restText: string, projectId: string, requireDaemon: RequireDaemonFn, notify: NotifyFn): Promise<void> {
+async function runMemoryAddCmd(restText: string, scope: ProjectScope, requireDaemon: RequireDaemonFn, notify: NotifyFn): Promise<void> {
   if (!restText) return notify("Usage: /memory add <content>", "warning");
   const res = await requireDaemon<{ memory?: { id: string }; vectorStored?: boolean; warning?: string }>(
-    "POST", "/api/memories", { content: restText, projectId, agentId: "tea", metadata: { source: "manual" } },
+    "POST", "/api/memories", { content: restText, projectId: scope.projectId, agentId: "tea", metadata: { source: "manual" } },
   );
   if (res) notify(`Saved memory ${res.memory?.id ?? ""} (vector=${Boolean(res.vectorStored)})${res.warning ? ` (${res.warning})` : ""}`);
 }
@@ -209,12 +212,12 @@ async function runMemoryStatusCmd(state: SessionState, requireDaemon: RequireDae
 const STANDBY_GATED_SUBCOMMANDS = new Set(["search", "list", "sleep", "status", "doctor"]);
 
 async function dispatchMemorySubcommand(
-  state: SessionState, sub: string, rest: string[], restText: string, projectId: string,
+  state: SessionState, sub: string, rest: string[], restText: string, scope: ProjectScope,
   requireDaemon: RequireDaemonFn, notify: NotifyFn, onUpgradeFailed: (reason: string) => void,
 ): Promise<void> {
   switch (sub) {
-    case "search": return await runMemorySearchCmd(restText, projectId, requireDaemon, notify);
-    case "add": return await runMemoryAddCmd(restText, projectId, requireDaemon, notify);
+    case "search": return await runMemorySearchCmd(restText, scope, requireDaemon, notify);
+    case "add": return await runMemoryAddCmd(restText, scope, requireDaemon, notify);
     case "list": return await runMemoryListCmd(rest[0], requireDaemon, notify);
     case "last": return runMemoryLastCmd(state, notify);
     case "pause":
@@ -231,7 +234,7 @@ async function dispatchMemorySubcommand(
 }
 
 export async function handleMemoryCommand(
-  state: SessionState, args: string, projectId: string, ctx: ExtensionContextLike, onUpgradeFailed: (reason: string) => void,
+  state: SessionState, args: string, scope: ProjectScope, ctx: ExtensionContextLike, onUpgradeFailed: (reason: string) => void,
 ): Promise<void> {
   const notify: NotifyFn = (msg, level = "info") => ctx.ui?.notify?.(sanitizeTerminal(msg), level);
   const requireDaemon: RequireDaemonFn = async <T>(method: string, urlPath: string, body: unknown, timeoutMs = COMMAND_TIMEOUT_MS) => {
@@ -247,7 +250,7 @@ export async function handleMemoryCommand(
     return notify(STANDBY_HINT_MSG, "info");
   }
   try {
-    await dispatchMemorySubcommand(state, sub, rest, restText, projectId, requireDaemon, notify, onUpgradeFailed);
+    await dispatchMemorySubcommand(state, sub, rest, restText, scope, requireDaemon, notify, onUpgradeFailed);
   } catch (err) {
     notify(`tea-memory error: ${err instanceof Error ? err.message : String(err)}`, "error");
   }

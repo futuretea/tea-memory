@@ -6,7 +6,14 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-import registerTeaMemoryExtension, { isOlderDaemonVersion, normalizeExtensionOptions, resolveDataDir, resolveProjectId } from "./tea-memory-ext.ts";
+import registerTeaMemoryExtension, {
+  isOlderDaemonVersion,
+  normalizeExtensionOptions,
+  normalizeGitRemoteUrl,
+  resolveDataDir,
+  resolveProjectId,
+  resolveProjectScope,
+} from "./tea-memory-ext.ts";
 
 function createFakePi() {
   const handlers = new Map();
@@ -1178,5 +1185,281 @@ test("tea extension supports standbyWhenUninitialized, /memory pause|resume, and
   } finally {
     server.close();
     fs.rmSync(emptyDir, { recursive: true, force: true });
+  }
+});
+
+test("normalizeGitRemoteUrl and resolveProjectScope normalize Git origin remotes while stripping credentials and preserving legacy aliases", () => {
+  // 1. URL normalization cases: HTTPS, HTTP, SSH, SCP, git://, uppercase, ports, credentials, query/fragment, local rejection.
+  assert.equal(normalizeGitRemoteUrl("https://github.com/FutureTea/tea-memory.git"), "github.com/futuretea/tea-memory");
+  assert.equal(normalizeGitRemoteUrl("https://github.com/FutureTea/tea-memory/"), "github.com/futuretea/tea-memory");
+  assert.equal(normalizeGitRemoteUrl("http://git.example.com:80/Team/App.git"), "git.example.com/team/app");
+  assert.equal(normalizeGitRemoteUrl("https://git.example.com:443/Team/App.git"), "git.example.com/team/app");
+  assert.equal(normalizeGitRemoteUrl("https://git.example.com:8443/Team/App.git"), "git.example.com:8443/team/app");
+  assert.equal(normalizeGitRemoteUrl("ssh://git@github.com:22/futuretea/tea-memory.git"), "github.com/futuretea/tea-memory");
+  assert.equal(normalizeGitRemoteUrl("ssh://git@git.example.com:2222/group/sub/repo.git"), "git.example.com:2222/group/sub/repo");
+  assert.equal(normalizeGitRemoteUrl("git@github.com:FutureTea/tea-memory.git"), "github.com/futuretea/tea-memory");
+  assert.equal(normalizeGitRemoteUrl("git://github.com/futuretea/tea-memory.git"), "github.com/futuretea/tea-memory");
+  assert.equal(normalizeGitRemoteUrl("git://github.com:9418/futuretea/tea-memory.git"), "github.com/futuretea/tea-memory");
+  assert.equal(
+    normalizeGitRemoteUrl("https://demo-user:demo-pass@github.com/FutureTea/tea-memory.git?ref=main#top"),
+    "github.com/futuretea/tea-memory",
+  );
+  // Local paths, file://, Windows drive paths, path traversal, and malformed credential-like SCP strings return null.
+  for (const bad of [
+    "",
+    "   ",
+    "/srv/git/tea-memory.git",
+    "./local-repo.git",
+    "../upstream.git",
+    "~/repos/tea-memory.git",
+    "file:///tmp/tea-memory.git",
+    "C:\\repos\\tea-memory.git",
+    "C:/repos/tea-memory.git",
+    "C:repos/tea-memory.git",
+    "https://github.com/org/../secret.git",
+    "https://github.com/org/repo/..?a=1",
+    "https://github.com/org/%2e%2e/repo.git",
+    "bad:pass@github.com:org/repo.git",
+    "git@github.com:.git",
+  ]) {
+    assert.equal(normalizeGitRemoteUrl(bad), null, `expected null for ${JSON.stringify(bad)}`);
+  }
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tea-mem-remote-"));
+  try {
+    // 2. Regular repo with multiple remotes, pushurl, quotes, and comments -> matches exact [remote "origin"] url.
+    const repoA = path.join(root, "tea-memory-main");
+    fs.mkdirSync(path.join(repoA, ".git", "worktrees", "wt-feat"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoA, ".git", "config"),
+      [
+        "[core]",
+        "\trepositoryformatversion = 0",
+        '[remote "upstream"]',
+        "\turl = https://github.com/other/upstream.git",
+        '[remote "origin-backup"]',
+        "\turl = https://github.com/other/backup.git",
+        '[remote "origin"]',
+        "\tpushurl = git@github.com:wrong/push-only.git",
+        '\turl = "https://demo-user:demo-pass@github.com/FutureTea/tea-memory.git" # main origin',
+      ].join("\n") + "\n",
+    );
+    assert.deepEqual(resolveProjectScope(repoA), {
+      projectId: "github.com/futuretea/tea-memory",
+      projectAliases: ["tea-memory-main"],
+    });
+    assert.equal(resolveProjectId(repoA), "github.com/futuretea/tea-memory");
+
+    // 3. Second clone in a differently named directory converges to the exact same canonical projectId.
+    const repoB = path.join(root, "another-clone-name");
+    fs.mkdirSync(path.join(repoB, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(repoB, ".git", "config"), '[remote "origin"]\n\turl = git@github.com:futuretea/tea-memory.git\n');
+    assert.deepEqual(resolveProjectScope(repoB), {
+      projectId: "github.com/futuretea/tea-memory",
+      projectAliases: ["another-clone-name"],
+    });
+
+    // 4. Linked worktree reads commondir/config and inherits main repo legacy basename alias.
+    const wt = path.join(root, "wt-feat-dir");
+    fs.mkdirSync(path.join(wt, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(wt, ".git"), `gitdir: ${path.join(repoA, ".git", "worktrees", "wt-feat")}\n`);
+    fs.writeFileSync(path.join(repoA, ".git", "worktrees", "wt-feat", "commondir"), "../..\n");
+    assert.deepEqual(resolveProjectScope(path.join(wt, "sub")), {
+      projectId: "github.com/futuretea/tea-memory",
+      projectAliases: ["tea-memory-main"],
+    });
+
+    // 5. Bare repo worktree reads bare config and strips .git for legacy alias.
+    const bare = path.join(root, "gamma-svc.git");
+    fs.mkdirSync(path.join(bare, "worktrees", "w1"), { recursive: true });
+    fs.writeFileSync(path.join(bare, "worktrees", "w1", "commondir"), "../..\n");
+    fs.writeFileSync(path.join(bare, "config"), '[remote "origin"]\n\turl = ssh://git@git.example.com:2222/team/gamma-svc.git\n');
+    const bareWt = path.join(root, "wt-gamma");
+    fs.mkdirSync(bareWt, { recursive: true });
+    fs.writeFileSync(path.join(bareWt, ".git"), `gitdir: ${path.join(bare, "worktrees", "w1")}\n`);
+    assert.deepEqual(resolveProjectScope(bareWt), {
+      projectId: "git.example.com:2222/team/gamma-svc",
+      projectAliases: ["gamma-svc"],
+    });
+
+    // 6. Submodule reads its own gitdir/config and stays isolated from parent repo's origin.
+    const subMod = path.join(repoA, "deps", "sub-pkg");
+    const subGitDir = path.join(repoA, ".git", "modules", "deps", "sub-pkg");
+    fs.mkdirSync(subGitDir, { recursive: true });
+    fs.mkdirSync(subMod, { recursive: true });
+    fs.writeFileSync(path.join(subMod, ".git"), "gitdir: ../../.git/modules/deps/sub-pkg\n");
+    fs.writeFileSync(path.join(subGitDir, "config"), '[remote "origin"]\n\turl = https://github.com/vendor/sub-pkg.git\n');
+    assert.deepEqual(resolveProjectScope(subMod), {
+      projectId: "github.com/vendor/sub-pkg",
+      projectAliases: ["sub-pkg"],
+    });
+
+    // 7. Local-path origin falls back cleanly to directory basename with no alias.
+    const localOriginRepo = path.join(root, "local-only-app");
+    fs.mkdirSync(path.join(localOriginRepo, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(localOriginRepo, ".git", "config"), '[remote "origin"]\n\turl = /tmp/bare-upstream.git\n');
+    assert.deepEqual(resolveProjectScope(localOriginRepo), {
+      projectId: "local-only-app",
+      projectAliases: [],
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("tea extension cross-turn recall dedup excludes live window IDs, expires after window, resets on compaction, and passes projectAliases", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tea-mem-dedup-"));
+  const dataDir = path.join(root, "data");
+  const repoDir = path.join(root, "legacy-folder");
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, ".git", "config"), '[remote "origin"]\n\turl = git@github.com:futuretea/tea-memory.git\n');
+
+  const token = "dedup-test-token";
+  const allMems = [
+    { id: "m1", content: "Prefer zero-CGO Go CLIs", score: 0.95 },
+    { id: "m2", content: "Run make ci before finishing", score: 0.88 },
+  ];
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    if (req.headers["x-tea-memory-token"] !== token) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+      seen.push({ url: req.url, body });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/api/memories/retrieve") {
+        const excluded = new Set(Array.isArray(body.excludeIds) ? body.excludeIds : []);
+        const hits = allMems.filter((m) => !excluded.has(m.id)).slice(0, 1);
+        res.end(
+          JSON.stringify({
+            context: hits.length > 0 ? `## Relevant Memories\n1. ${hits[0].content}` : "",
+            usedMemories: hits,
+            byWords: false,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/memories/search") {
+        res.end(JSON.stringify({ results: allMems, byWords: false }));
+        return;
+      }
+      if (req.url === "/api/memories") {
+        res.end(JSON.stringify({ memory: { id: "m-new" }, vectorStored: true }));
+        return;
+      }
+      if (req.url === "/api/memories/extract") {
+        res.end(JSON.stringify({ created: [], deleted: [] }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = `127.0.0.1:${server.address().port}`;
+  fs.writeFileSync(path.join(dataDir, "daemon.json"), JSON.stringify({ pid: process.pid, addr, token }), { mode: 0o600 });
+
+  try {
+    // Use a 2-turn dedup window to test exclusion, exhaustion, window expiry, compaction, and same-turn re-query.
+    const { pi, handlers, commands } = createFakePi();
+    registerTeaMemoryExtension(pi, { env: {}, dataDir, recallDedupTurns: 2 });
+    const ctxHandler = handlers.get("context");
+    const endHandler = handlers.get("agent_end");
+    const cmd = commands.get("memory");
+    const extCtx = { cwd: repoDir, ui: { notify: () => {} } };
+
+    // Turn 1: recalls m1, sends normalized projectId + legacy projectAliases, no excludeIds.
+    const u1 = { role: "user", content: "Turn 1", timestamp: 100 };
+    const t1 = await ctxHandler({ messages: [u1] }, extCtx);
+    assert.equal(t1.messages.length, 2);
+    assert.match(t1.messages[1].content, /zero-CGO Go CLIs/);
+    const r1Ts = t1.messages[1].timestamp;
+    assert.equal(seen[0].body.projectId, "github.com/futuretea/tea-memory");
+    assert.deepEqual(seen[0].body.projectAliases, ["legacy-folder"]);
+    assert.equal(seen[0].body.excludeIds, undefined);
+
+    // Turn 2: excludes m1 -> backfills m2 while preserving Turn 1's pinned block byte-identically.
+    const a1 = { role: "assistant", content: "Ans 1" };
+    const u2 = { role: "user", content: "Turn 2", timestamp: 200 };
+    const t2 = await ctxHandler({ messages: [u1, a1, u2] }, extCtx);
+    assert.deepEqual(seen[1].body.excludeIds, ["m1"]);
+    assert.equal(t2.messages.length, 5);
+    assert.equal(t2.messages[1].timestamp, r1Ts);
+    assert.match(t2.messages[4].content, /Run make ci/);
+
+    // Turn 3: excludes both m2 and m1 (window=2 covers U2 and U1) -> empty recall on U3, earlier pins intact.
+    const a2 = { role: "assistant", content: "Ans 2" };
+    const u3 = { role: "user", content: "Turn 3", timestamp: 300 };
+    const t3 = await ctxHandler({ messages: [u1, a1, u2, a2, u3] }, extCtx);
+    assert.deepEqual(new Set(seen[2].body.excludeIds), new Set(["m1", "m2"]));
+    assert.equal(t3.messages.length, 7);
+    assert.equal(t3.messages[6], u3);
+
+    // Turn 4: window=2 covers only U3 (empty) and U2 (m2), so U1's m1 has expired and is recalled again.
+    const a3 = { role: "assistant", content: "Ans 3" };
+    const u4 = { role: "user", content: "Turn 4", timestamp: 400 };
+    const t4 = await ctxHandler({ messages: [u1, a1, u2, a2, u3, a3, u4] }, extCtx);
+    assert.deepEqual(seen[3].body.excludeIds, ["m2"]);
+    assert.equal(t4.messages.length, 10);
+    assert.match(t4.messages[9].content, /zero-CGO Go CLIs/);
+
+    // Compaction drops earlier history -> U5 sees no live pinned turns in filtered, so excludeIds is omitted and m1 recalls cleanly.
+    const u5 = { role: "user", content: "Turn 5 after compact", timestamp: 500 };
+    const t5 = await ctxHandler({ messages: [{ role: "assistant", content: "Summary of prior turns" }, u5] }, extCtx);
+    assert.equal(seen[4].body.excludeIds, undefined);
+    assert.equal(t5.messages.length, 3);
+    assert.match(t5.messages[2].content, /zero-CGO Go CLIs/);
+
+    // Same-turn re-query (cwd switched before assistant replied) must never exclude its own prior pin at activeUserIdx.
+    const otherDir = path.join(root, "plain-dir");
+    fs.mkdirSync(otherDir, { recursive: true });
+    await ctxHandler({ messages: [{ role: "assistant", content: "Summary of prior turns" }, u5] }, { cwd: otherDir });
+    assert.equal(seen[5].body.excludeIds, undefined);
+    assert.equal(seen[5].body.projectId, "plain-dir");
+
+    // session_tree branch rewind clears dedup exclusions cleanly.
+    const sessionTree = handlers.get("session_tree");
+    sessionTree({}, extCtx);
+    const beforeTreeCount = seen.length;
+    await ctxHandler({ messages: [u1] }, extCtx);
+    assert.equal(seen[beforeTreeCount].body.excludeIds, undefined);
+
+    // Manual /memory search sends projectAliases and NEVER sends excludeIds; /memory add uses canonical projectId.
+    await cmd.handler("search sqlite", extCtx);
+    const searchReq = seen.find((r) => r.url === "/api/memories/search");
+    assert.equal(searchReq.body.projectId, "github.com/futuretea/tea-memory");
+    assert.deepEqual(searchReq.body.projectAliases, ["legacy-folder"]);
+    assert.equal(searchReq.body.excludeIds, undefined);
+
+    await cmd.handler("add Keep zero CGO", extCtx);
+    const addReq = seen.find((r) => r.url === "/api/memories");
+    assert.equal(addReq.body.projectId, "github.com/futuretea/tea-memory");
+
+    // agent_end sends canonical projectId + projectAliases.
+    endHandler(
+      { messages: [{ role: "user", content: "Remember Go", timestamp: 600 }, { role: "assistant", content: "Ok", timestamp: 601 }] },
+      extCtx,
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    const extractReq = seen.find((r) => r.url === "/api/memories/extract");
+    assert.equal(extractReq.body.projectId, "github.com/futuretea/tea-memory");
+    assert.deepEqual(extractReq.body.projectAliases, ["legacy-folder"]);
+
+    // recallDedupTurns: 0 disables dedup completely.
+    const { pi: piNoDedup, handlers: hNoDedup } = createFakePi();
+    registerTeaMemoryExtension(piNoDedup, { env: {}, dataDir, recallDedupTurns: 0 });
+    const ctxNoDedup = hNoDedup.get("context");
+    const beforeCount = seen.length;
+    await ctxNoDedup({ messages: [u1] }, extCtx);
+    await ctxNoDedup({ messages: [u1, a1, u2] }, extCtx);
+    assert.equal(seen[beforeCount + 1].body.excludeIds, undefined);
+  } finally {
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

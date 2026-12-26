@@ -25,6 +25,11 @@ export interface ExtensionAPILike {
   ): void;
 }
 
+export interface ProjectScope {
+  projectId: string;
+  projectAliases: string[];
+}
+
 export interface TeaMemoryExtensionOptions {
   env?: NodeJS.ProcessEnv;
   dataDir?: string;
@@ -33,6 +38,7 @@ export interface TeaMemoryExtensionOptions {
   expectedVersion?: string;
   autoRestartOnVersionMismatch?: boolean;
   standbyWhenUninitialized?: boolean;
+  recallDedupTurns?: number;
 }
 
 export interface ResolveBinaryOptions {
@@ -55,6 +61,8 @@ export const SUPPORTED_TARGETS: readonly SupportedTarget[];
 
 export function resolveBinaryPath(opts?: ResolveBinaryOptions): string | null;
 export function resolveDataDir(env?: NodeJS.ProcessEnv): string;
+export function normalizeGitRemoteUrl(raw: string): string | null;
+export function resolveProjectScope(cwd?: string): ProjectScope;
 export function resolveProjectId(cwd?: string): string;
 export function extractText(content: unknown): string;
 export function isMemoryInitialized(dataDir: string): boolean;

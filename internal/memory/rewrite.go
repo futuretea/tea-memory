@@ -154,16 +154,18 @@ func (s *Service) RewriteQuery(ctx context.Context, query string) (string, bool)
 
 // RetrieveRequest requests formatted prompt context for an upcoming agent turn.
 type RetrieveRequest struct {
-	Message      string   `json:"message"`
-	ThreadID     string   `json:"threadId,omitempty"`
-	UserIDs      []string `json:"userIds,omitempty"`
-	AgentID      string   `json:"agentId,omitempty"`
-	ProjectID    string   `json:"projectId,omitempty"`
-	OnlyProject  string   `json:"onlyProject,omitempty"`
-	Limit        int      `json:"limit,omitempty"`
-	Threshold    *float64 `json:"threshold,omitempty"`
-	RewriteQuery *bool    `json:"rewriteQuery,omitempty"`
-	Auto         bool     `json:"auto,omitempty"` // when true, honors cfg.Memory.Enabled && AutoRetrieve
+	Message        string   `json:"message"`
+	ThreadID       string   `json:"threadId,omitempty"`
+	UserIDs        []string `json:"userIds,omitempty"`
+	AgentID        string   `json:"agentId,omitempty"`
+	ProjectID      string   `json:"projectId,omitempty"`
+	ProjectAliases []string `json:"projectAliases,omitempty"`
+	OnlyProject    string   `json:"onlyProject,omitempty"`
+	Limit          int      `json:"limit,omitempty"`
+	Threshold      *float64 `json:"threshold,omitempty"`
+	ExcludeIDs     []string `json:"excludeIds,omitempty"`
+	RewriteQuery   *bool    `json:"rewriteQuery,omitempty"`
+	Auto           bool     `json:"auto,omitempty"` // when true, honors cfg.Memory.Enabled && AutoRetrieve
 }
 
 // UsedMemory is a compact reference to one retrieved memory.
@@ -217,15 +219,17 @@ func (s *Service) Retrieve(ctx context.Context, req RetrieveRequest) (*RetrieveR
 	}
 
 	sr, err := s.Search(ctx, SearchRequest{
-		Query:        msg,
-		Limit:        limit,
-		Threshold:    threshold,
-		ThreadID:     req.ThreadID,
-		UserIDs:      req.UserIDs,
-		AgentID:      req.AgentID,
-		ProjectID:    req.ProjectID,
-		OnlyProject:  req.OnlyProject,
-		RewriteQuery: req.RewriteQuery,
+		Query:          msg,
+		Limit:          limit,
+		Threshold:      threshold,
+		ThreadID:       req.ThreadID,
+		UserIDs:        req.UserIDs,
+		AgentID:        req.AgentID,
+		ProjectID:      req.ProjectID,
+		ProjectAliases: req.ProjectAliases,
+		OnlyProject:    req.OnlyProject,
+		ExcludeIDs:     req.ExcludeIDs,
+		RewriteQuery:   req.RewriteQuery,
 	})
 	if err != nil {
 		return nil, err

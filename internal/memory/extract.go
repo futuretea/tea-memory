@@ -25,14 +25,15 @@ type TurnMessage struct {
 
 // ExtractRequest provides conversation messages and isolation metadata for after-turn extraction.
 type ExtractRequest struct {
-	Messages  []TurnMessage `json:"messages"`
-	ThreadID  string        `json:"threadId,omitempty"`
-	MessageID string        `json:"messageId,omitempty"`
-	UserID    string        `json:"userId,omitempty"`
-	AgentID   string        `json:"agentId,omitempty"`
-	ProjectID string        `json:"projectId,omitempty"`
-	TimeZone  string        `json:"timeZone,omitempty"`
-	Auto      bool          `json:"auto,omitempty"` // when true, honors cfg.Memory.Enabled && AutoSummarize
+	Messages       []TurnMessage `json:"messages"`
+	ThreadID       string        `json:"threadId,omitempty"`
+	MessageID      string        `json:"messageId,omitempty"`
+	UserID         string        `json:"userId,omitempty"`
+	AgentID        string        `json:"agentId,omitempty"`
+	ProjectID      string        `json:"projectId,omitempty"`
+	ProjectAliases []string      `json:"projectAliases,omitempty"`
+	TimeZone       string        `json:"timeZone,omitempty"`
+	Auto           bool          `json:"auto,omitempty"` // when true, honors cfg.Memory.Enabled && AutoSummarize
 }
 
 // ExtractedMemory identifies one memory created or deleted during after-turn extraction.
@@ -198,8 +199,8 @@ func (s *Service) completeExtractLLM(ctx context.Context, model, lang, conversat
 
 // filterProjectScope restricts extraction candidates so a turn in project B never
 // deletes or deduplicates against memories scoped to another project A.
-func filterProjectScope(results []store.ScoredMemory, currentProject string, limit int) []store.ScoredMemory {
-	if currentProject == "" {
+func filterProjectScope(results []store.ScoredMemory, currentProject string, aliases []string, limit int) []store.ScoredMemory {
+	if !hasProjectScope(currentProject, aliases) {
 		if limit > 0 && len(results) > limit {
 			return results[:limit]
 		}
@@ -207,7 +208,7 @@ func filterProjectScope(results []store.ScoredMemory, currentProject string, lim
 	}
 	out := make([]store.ScoredMemory, 0, len(results))
 	for _, m := range results {
-		if m.ProjectID == "" || strings.EqualFold(m.ProjectID, currentProject) {
+		if m.ProjectID == "" || matchesProject(m.ProjectID, currentProject, aliases) {
 			out = append(out, m)
 			if limit > 0 && len(out) >= limit {
 				break
@@ -232,19 +233,20 @@ func (s *Service) runDeleteOp(ctx context.Context, req ExtractRequest, query str
 		userIDs = []string{req.UserID}
 	}
 	sr, err := s.Search(ctx, SearchRequest{
-		Query:        query,
-		Limit:        20,
-		Threshold:    0,
-		UserIDs:      userIDs,
-		AgentID:      req.AgentID,
-		ProjectID:    req.ProjectID,
-		RecordAccess: &noAccess,
-		RewriteQuery: &noRewrite,
+		Query:          query,
+		Limit:          20,
+		Threshold:      0,
+		UserIDs:        userIDs,
+		AgentID:        req.AgentID,
+		ProjectID:      req.ProjectID,
+		ProjectAliases: req.ProjectAliases,
+		RecordAccess:   &noAccess,
+		RewriteQuery:   &noRewrite,
 	})
 	if err != nil {
 		return nil, err
 	}
-	candidates := filterProjectScope(sr.Results, req.ProjectID, 10)
+	candidates := filterProjectScope(sr.Results, req.ProjectID, req.ProjectAliases, 10)
 	if len(candidates) == 0 {
 		return nil, nil
 	}
@@ -301,19 +303,20 @@ func (s *Service) runAddOp(ctx context.Context, req ExtractRequest, op memoryOp,
 
 	// Stage 1: retrieve up to 5 similar candidates within current project + global scope.
 	sr, err := s.Search(ctx, SearchRequest{
-		Query:        safeContent,
-		Limit:        15,
-		Threshold:    0.3,
-		UserIDs:      userIDs,
-		AgentID:      req.AgentID,
-		ProjectID:    req.ProjectID,
-		RecordAccess: &noAccess,
-		RewriteQuery: &noRewrite,
+		Query:          safeContent,
+		Limit:          15,
+		Threshold:      0.3,
+		UserIDs:        userIDs,
+		AgentID:        req.AgentID,
+		ProjectID:      req.ProjectID,
+		ProjectAliases: req.ProjectAliases,
+		RecordAccess:   &noAccess,
+		RewriteQuery:   &noRewrite,
 	})
 	if err != nil {
 		return nil, err
 	}
-	candidates := filterProjectScope(sr.Results, req.ProjectID, 5)
+	candidates := filterProjectScope(sr.Results, req.ProjectID, req.ProjectAliases, 5)
 
 	// Stage 2: LLM semantic deduplication judgment (fails open on transient LLM/parse error).
 	if len(candidates) > 0 && s.isSemanticDuplicate(ctx, req.ProjectID, safeContent, anchors, candidates) {
@@ -379,19 +382,20 @@ func (s *Service) runTemporaryCleanup(ctx context.Context, req ExtractRequest, c
 		userIDs = []string{req.UserID}
 	}
 	sr, err := s.Search(ctx, SearchRequest{
-		Query:        conversation,
-		Limit:        40,
-		Threshold:    0.3,
-		UserIDs:      userIDs,
-		AgentID:      req.AgentID,
-		ProjectID:    req.ProjectID,
-		RecordAccess: &noAccess,
-		RewriteQuery: &noRewrite,
+		Query:          conversation,
+		Limit:          40,
+		Threshold:      0.3,
+		UserIDs:        userIDs,
+		AgentID:        req.AgentID,
+		ProjectID:      req.ProjectID,
+		ProjectAliases: req.ProjectAliases,
+		RecordAccess:   &noAccess,
+		RewriteQuery:   &noRewrite,
 	})
 	if err != nil {
 		return nil, err
 	}
-	scoped := filterProjectScope(sr.Results, req.ProjectID, 20)
+	scoped := filterProjectScope(sr.Results, req.ProjectID, req.ProjectAliases, 20)
 	var tempMems []store.ScoredMemory
 	byID := map[string]store.ScoredMemory{}
 	for _, m := range scoped {

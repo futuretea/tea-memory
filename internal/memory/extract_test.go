@@ -388,3 +388,112 @@ func TestFormatMemoriesForContextEnforcesWorkspacePrecedence(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractProjectAliasesCompatibilityAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	cfg := config.Default(t.TempDir())
+	cfg.Memory.QueryRewriting = false
+	emb := &fakeEmbedder{
+		provider: &embeddings.Provider{Type: "local", Model: "dim2"},
+		vecFn:    func(string) ([]float32, error) { return []float32{1, 0}, nil },
+	}
+	svc := NewService(db, func() *config.Config { return cfg }, emb)
+	defer svc.Close()
+
+	// Seed legacy basename memories for this repo plus an unrelated repo memory.
+	legacyDup, _ := svc.Create(ctx, store.CreateInput{
+		Content:   "Uses Go 1.26 with zero CGO",
+		ProjectID: "tea-memory",
+		Metadata:  store.MemoryMetadata{Source: "manual", Durability: "permanent"},
+	})
+	legacyForget, _ := svc.Create(ctx, store.CreateInput{
+		Content:   "Old Jenkins pipeline URL",
+		ProjectID: "tea-memory",
+		Metadata:  store.MemoryMetadata{Source: "manual", Durability: "permanent"},
+	})
+	legacyTemp, _ := svc.Create(ctx, store.CreateInput{
+		Content:   "Temporary migration note for v0.1",
+		ProjectID: "tea-memory",
+		Metadata:  store.MemoryMetadata{Source: "auto", Durability: "temporary"},
+	})
+	otherRepo, _ := svc.Create(ctx, store.CreateInput{
+		Content:   "Other repo Jenkins pipeline URL",
+		ProjectID: "other-repo",
+		Metadata:  store.MemoryMetadata{Source: "manual", Durability: "permanent"},
+	})
+
+	svc.LLM = &fakeLLM{
+		model: "openai:gpt-4o-mini",
+		fn: func(_ context.Context, req llm.Request) (*llm.Response, error) {
+			switch {
+			case strings.Contains(req.System, "memory management assistant"):
+				return &llm.Response{Text: `[
+					{"operation": "delete", "content": "Jenkins pipeline"},
+					{"operation": "add", "content": "Uses Go 1.26 with zero CGO", "durability": "permanent"},
+					{"operation": "add", "content": "Uses SQLite WAL mode", "durability": "permanent"}
+				]`}, nil
+			case strings.Contains(req.Prompt, "Which memories should be deleted"):
+				// Candidate list must contain legacyForget (scoped via alias) and never otherRepo.
+				if strings.Contains(req.Prompt, "Other repo Jenkins") {
+					t.Errorf("delete prompt leaked unrelated repo memory:\n%s", req.Prompt)
+				}
+				for idx, line := range strings.Split(req.Prompt, "\n") {
+					if strings.Contains(line, "Old Jenkins pipeline URL") {
+						parts := strings.SplitN(strings.TrimSpace(line), ".", 2)
+						if len(parts) == 2 {
+							return &llm.Response{Text: "[" + parts[0] + "]"}, nil
+						}
+					}
+					_ = idx
+				}
+				return &llm.Response{Text: "[]"}, nil
+			case strings.Contains(req.Prompt, "Is the new memory essentially a duplicate"):
+				if strings.Contains(req.Prompt, "New memory to add ([project:github.com/futuretea/tea-memory]): \"Uses Go 1.26 with zero CGO\"") &&
+					strings.Contains(req.Prompt, legacyDup.Memory.Content) {
+					return &llm.Response{Text: `{"isDuplicate": true}`}, nil
+				}
+				return &llm.Response{Text: `{"isDuplicate": false}`}, nil
+			case strings.Contains(req.System, "memory cleanup assistant"):
+				return &llm.Response{Text: `["` + legacyTemp.Memory.ID + `", "` + otherRepo.Memory.ID + `"]`}, nil
+			default:
+				return &llm.Response{Text: "[]"}, nil
+			}
+		},
+	}
+
+	res, err := svc.Extract(ctx, ExtractRequest{
+		ProjectID:      "github.com/futuretea/tea-memory",
+		ProjectAliases: []string{"tea-memory"},
+		Messages: []TurnMessage{
+			{Role: "user", ID: "u1", Content: "Forget the Jenkins URL; we use Go 1.26 zero CGO and SQLite WAL; v0.1 migration is finished.", SentAt: "2026-05-10T10:00:00Z", TimeZone: "UTC"},
+			{Role: "assistant", ID: "a1", Content: "Understood."},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy duplicate prevented duplicate creation; genuinely new fact persisted under canonical ProjectID.
+	if len(res.Created) != 1 || res.Created[0].Content != "Uses SQLite WAL mode" {
+		t.Fatalf("expected only new SQLite WAL memory created (legacy dup skipped), got %+v", res.Created)
+	}
+	createdMem, err := svc.Get(ctx, res.Created[0].ID)
+	if err != nil || createdMem.ProjectID != "github.com/futuretea/tea-memory" {
+		t.Fatalf("expected newly extracted memory to use canonical projectId, got %+v err=%v", createdMem, err)
+	}
+
+	// 2. Legacy explicit-forget and temporary memories were deleted; legacyDup and otherRepo survived untouched.
+	if _, err := svc.Get(ctx, legacyForget.Memory.ID); err == nil {
+		t.Fatal("expected legacy project memory to be deleted by explicit forget")
+	}
+	if _, err := svc.Get(ctx, legacyTemp.Memory.ID); err == nil {
+		t.Fatal("expected legacy temporary memory to be cleaned up")
+	}
+	if _, err := svc.Get(ctx, legacyDup.Memory.ID); err != nil {
+		t.Fatalf("legacy surviving memory should remain: %v", err)
+	}
+	if _, err := svc.Get(ctx, otherRepo.Memory.ID); err != nil {
+		t.Fatalf("unrelated repo memory must remain isolated: %v", err)
+	}
+}

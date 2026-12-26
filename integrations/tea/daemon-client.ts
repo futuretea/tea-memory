@@ -24,11 +24,12 @@ export interface TeaMemoryExtensionOptions {
   expectedVersion?: string;
   autoRestartOnVersionMismatch?: boolean;
   standbyWhenUninitialized?: boolean;
+  recallDedupTurns?: number;
 }
 
 export type DaemonMeta = { pid: number; addr: string; token: string; version?: string };
 export type RecalledMemory = { id: string; content: string; score: number };
-export type PinnedRecall = { content: string; timestamp: number };
+export type PinnedRecall = { content: string; timestamp: number; memoryIds: string[] };
 export type NotifyFn = (msg: string, level?: "info" | "warning" | "error") => void;
 export type RequireDaemonFn = <T>(method: string, urlPath: string, body: unknown, timeoutMs?: number) => Promise<T | null>;
 
@@ -39,6 +40,7 @@ export interface SessionState {
   expectedVersion: string;
   autoRestartOnVersionMismatch: boolean;
   standbyWhenUninitialized: boolean;
+  recallDedupTurns: number;
   paused: boolean;
   sessionEpoch: number;
   upgradeAttempted: boolean;
@@ -67,6 +69,7 @@ const OPTION_KEYS = new Set([
   "expectedVersion",
   "autoRestartOnVersionMismatch",
   "standbyWhenUninitialized",
+  "recallDedupTurns",
 ]);
 
 export function normalizeExtensionOptions(envOrOpts?: NodeJS.ProcessEnv | TeaMemoryExtensionOptions): TeaMemoryExtensionOptions {
