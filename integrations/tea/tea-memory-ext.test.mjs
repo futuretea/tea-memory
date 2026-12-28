@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import "./tea-memory-extract.test.mjs";
 
 import registerTeaMemoryExtension, {
   isOlderDaemonVersion,

@@ -74,10 +74,7 @@ func (s *Service) Extract(ctx context.Context, req ExtractRequest) (*ExtractResu
 	}
 	res.UsedModel = model
 
-	recent := req.Messages
-	if len(recent) > 4 {
-		recent = recent[len(recent)-4:]
-	}
+	recent := extractionWindow(req.Messages)
 	s.backfillBeforeExtract(ctx)
 
 	lang := s.detectExtractLanguage(ctx, recent, req.Messages)
@@ -104,6 +101,33 @@ func (s *Service) Extract(ctx context.Context, req ExtractRequest) (*ExtractResu
 		res.Deleted = append(res.Deleted, cleaned...)
 	}
 	return res, nil
+}
+
+// Keep recent context unless the tail would split the latest exchange.
+// CLI and HTTP callers can supply progress or tool events even after the answer.
+func extractionWindow(messages []TurnMessage) []TurnMessage {
+	const limit = 4
+	if len(messages) <= limit {
+		return messages
+	}
+	start := len(messages) - limit
+	answer := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		if m.Summary || strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		if m.Role == "user" {
+			if i < start && answer >= 0 {
+				return []TurnMessage{m, messages[answer]}
+			}
+			break
+		}
+		if m.Role == "assistant" && answer < 0 {
+			answer = i
+		}
+	}
+	return messages[start:]
 }
 
 func (s *Service) prepareExtractRequest(req ExtractRequest) (model, skipReason string) {

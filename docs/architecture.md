@@ -69,7 +69,7 @@ flowchart TD
 
 ## After-Turn Extraction & Chronology
 
-`Service.Extract` processes the latest 4 conversation messages (requiring at least 2):
+`Service.Extract` requires at least two messages and selects the model input for both automatic and manual extraction. It uses the last four messages (or fewer). If that would drop the latest user request and there is a subsequent answer, it uses the request and final answer instead. Empty messages and summaries do not count as either side of that pair.
 
 1. **Language locking (`internal/memory/language.go`)**: detects Chinese, Japanese, or Korean from user prose while excluding fenced code blocks and paths/URLs; falls back to the newest 40 stored memories when the current turn is inconclusive.
 2. **Chronology anchors (`internal/memory/chronology.go`)**: attaches validated `{messageId, sentAt, timeZone}` `originAnchors` from non-summary user messages so saved-at timestamps are never confused with event or deadline dates.

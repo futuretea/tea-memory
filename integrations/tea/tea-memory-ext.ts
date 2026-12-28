@@ -59,6 +59,7 @@ interface RetrieveResponse {
 }
 
 const EXTRACT_TIMEOUT_MS = 30_000;
+const MAX_DAEMON_REQUEST_BYTES = 4 * 1024 * 1024;
 const DEFAULT_RECALL_DEDUP_TURNS = 5;
 const TRANSIENT_BACKFILL_WARNING = "vectors are being backfilled in the background";
 const DAEMON_UNAVAILABLE_HINT = "tea-memory: daemon is unavailable; recall/extraction skipped. Run `tea-memory doctor` to diagnose.";
@@ -77,14 +78,13 @@ export function extractText(content: unknown): string {
   return parts.join("\n").trim();
 }
 
+function hasToolCall(message: ContextMessageLike): boolean {
+  return Array.isArray(message.content) && message.content.some((part) => part?.type === "toolCall");
+}
+
 function hasPendingToolTail(messages: ContextMessageLike[]): boolean {
-  if (messages.length === 0) return false;
-  const last = messages[messages.length - 1];
-  if (last.role === "toolResult" || last.role === "tool") return true;
-  if (last.role === "assistant" && Array.isArray(last.content)) {
-    return last.content.some((p) => p && typeof p === "object" && (p as Record<string, unknown>).type === "toolCall");
-  }
-  return false;
+  const last = messages.at(-1);
+  return last?.role === "toolResult" || last?.role === "tool" || (last?.role === "assistant" && hasToolCall(last));
 }
 
 function clearRecallState(state: SessionState): void {
@@ -272,9 +272,10 @@ async function handleContextRecall(state: SessionState, event: Record<string, un
 }
 
 function buildExtractMessages(rawMessages: ContextMessageLike[], tz: string) {
+  // agent_end contains this run's new messages, including any follow-ups.
+  // Tool-call text is progress, not an answer. The service owns the context budget.
   return rawMessages
-    .filter((m) => m && (m.role === "user" || m.role === "assistant"))
-    .slice(-4)
+    .filter((m) => m?.role === "user" || (m?.role === "assistant" && m.stopReason !== "toolUse" && !hasToolCall(m)))
     .map((m, idx) => ({
       role: m.role as string,
       id: `m-${m.timestamp ?? idx}`,
@@ -283,6 +284,23 @@ function buildExtractMessages(rawMessages: ContextMessageLike[], tz: string) {
       timeZone: tz,
     }))
     .filter((m) => m.content.length > 0);
+}
+
+function buildExtractBody(messages: ReturnType<typeof buildExtractMessages>, scope: ProjectScope, timeZone: string) {
+  const body = {
+    messages,
+    projectId: scope.projectId,
+    projectAliases: scope.projectAliases.length ? scope.projectAliases : undefined,
+    agentId: "tea",
+    timeZone,
+    auto: true,
+  };
+  // Only reduce the payload for transport. Never clip the text of either message.
+  if (messages.length <= 2 || Buffer.byteLength(JSON.stringify(body)) <= MAX_DAEMON_REQUEST_BYTES) return body;
+  const answer = messages.findLastIndex((m) => m.role === "assistant");
+  const user = messages.findLastIndex((m, i) => i < answer && m.role === "user");
+  if (user >= 0) body.messages = [messages[user], messages[answer]];
+  return body;
 }
 
 function handleExtractOutcome(state: SessionState, ctx: ExtensionContextLike, res: ExtractResponse | null): void {
@@ -303,16 +321,7 @@ function handleAgentEndExtract(state: SessionState, event: Record<string, unknow
   const turnMsgs = buildExtractMessages(rawMessages, tz);
   if (turnMsgs.length < 2) return;
 
-  const scope = resolveProjectScope(ctx?.cwd);
-  const extractBody: Record<string, unknown> = {
-    messages: turnMsgs,
-    projectId: scope.projectId,
-    agentId: "tea",
-    timeZone: tz,
-    auto: true,
-  };
-  if (scope.projectAliases.length > 0) extractBody.projectAliases = scope.projectAliases;
-
+  const extractBody = buildExtractBody(turnMsgs, resolveProjectScope(ctx?.cwd), tz);
   const epoch = state.sessionEpoch;
   void callDaemon<ExtractResponse>(
     state, "POST", "/api/memories/extract", extractBody, EXTRACT_TIMEOUT_MS, notifyUpgradeFailed(state, ctx),
